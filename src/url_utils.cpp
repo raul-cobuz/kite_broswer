@@ -1,3 +1,4 @@
+#include "tracking_params.inc"
 #include "url_utils.h"
 
 #include <arpa/inet.h>
@@ -33,13 +34,6 @@ static std::string escape_query(const std::string &text) {
     gchar *escaped = g_uri_escape_string(text.c_str(), NULL, TRUE);
     std::string result = escaped ? escaped : "";
     g_free(escaped);
-    return result;
-}
-
-std::string lower_ascii(const std::string &text) {
-    gchar *lower = g_ascii_strdown(text.c_str(), -1);
-    std::string result = lower ? lower : "";
-    g_free(lower);
     return result;
 }
 
@@ -230,7 +224,7 @@ std::string url_host(const std::string &url) {
     return result;
 }
 
-std::string url_origin(const std::string &url) {
+std::string url_origin(const std::string &url, bool include_default_port) {
     if (url.empty())
         return "";
 
@@ -246,12 +240,15 @@ std::string url_origin(const std::string &url) {
     std::string result;
     if (scheme && *scheme && host && *host) {
         gint port = g_uri_get_port(parsed);
-        if (port < 0) {
-            if (g_ascii_strcasecmp(scheme, "http") == 0)
-                port = 80;
-            else if (g_ascii_strcasecmp(scheme, "https") == 0)
-                port = 443;
-        }
+        gint default_port = -1;
+        if (g_ascii_strcasecmp(scheme, "http") == 0)
+            default_port = 80;
+        else if (g_ascii_strcasecmp(scheme, "https") == 0)
+            default_port = 443;
+        if (include_default_port && port < 0)
+            port = default_port;
+        else if (!include_default_port && port == default_port)
+            port = -1;
         gchar *lower_scheme = g_ascii_strdown(scheme, -1);
         gchar *lower_host = g_ascii_strdown(host, -1);
         std::string host_part = lower_host;
@@ -274,20 +271,11 @@ static bool is_tracking_param(const std::string &name) {
     for (guchar c : name)
         lower.push_back((gchar)g_ascii_tolower(c));
 
-    if (lower.rfind("utm_", 0) == 0 || lower.rfind("hsa_", 0) == 0 || lower.rfind("mtm_", 0) == 0)
-        return true;
-
-    static const char *const names[] = {
-        "fbclid",       "gclid",         "dclid",        "gclsrc",       "wbraid",       "gbraid",
-        "gad_source",   "msclkid",       "mc_cid",       "mc_eid",       "mkt_tok",      "igshid",
-        "twclid",       "ttclid",        "yclid",        "srsltid",      "_hsenc",       "_hsmi",
-        "__hssc",       "__hstc",        "__hsfp",       "oly_anon_id",  "oly_enc_id",   "vero_id",
-        "vero_conv",    "wickedid",      "_ga",          "_gl",          "ref_src",      "ref_url",
-        "__twitter_impression",          "guccounter",   "guce_referrer", "guce_referrer_sig",
-        "spm",          "openstat",      "_openstat",    "pk_campaign",  "pk_kwd",       "pk_source",
-        "pk_medium",
-    };
-    for (const char *candidate : names) {
+    for (const char *prefix : kTrackingPrefixes) {
+        if (lower.rfind(prefix, 0) == 0)
+            return true;
+    }
+    for (const char *candidate : kTrackingNames) {
         if (lower == candidate)
             return true;
     }

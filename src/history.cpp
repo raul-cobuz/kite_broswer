@@ -11,6 +11,7 @@
 
 static sqlite3 *db = nullptr;
 static gchar *db_path = nullptr;
+static guint history_prune_source = 0;
 
 static int capped_limit(int limit) {
     if (limit <= 0)
@@ -63,6 +64,45 @@ static bool table_has_column(const char *table, const char *column) {
     return found;
 }
 
+// The history table has no rowid. Keep a stable integer key for each URL
+// so trigger updates can address the FTS row directly.
+static bool init_history_search() {
+    return exec_sql(
+        "BEGIN IMMEDIATE;"
+        "CREATE TABLE IF NOT EXISTS history_search_rows(id INTEGER PRIMARY KEY, url TEXT UNIQUE NOT NULL);"
+        "CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(search_text, tokenize='trigram');"
+        "INSERT INTO history_search_rows(url) SELECT url FROM history "
+        "WHERE NOT EXISTS (SELECT 1 FROM history_search_rows LIMIT 1);"
+        "INSERT INTO history_fts(rowid, search_text) "
+        "SELECT id, search_text FROM history_search_rows JOIN history USING(url) "
+        "WHERE NOT EXISTS (SELECT 1 FROM history_fts LIMIT 1);"
+        "CREATE TRIGGER IF NOT EXISTS history_fts_insert AFTER INSERT ON history BEGIN "
+        "INSERT INTO history_search_rows(url) VALUES(new.url);"
+        "INSERT INTO history_fts(rowid,search_text) VALUES(last_insert_rowid(),lower(new.url || ' ' || new.title));"
+        "END;"
+        "CREATE TRIGGER IF NOT EXISTS history_fts_update AFTER UPDATE OF url,title ON history "
+        "WHEN new.url<>old.url OR new.title<>old.title BEGIN "
+        "UPDATE history_search_rows SET url=new.url WHERE url=old.url;"
+        "UPDATE history_fts SET search_text=lower(new.url || ' ' || new.title) "
+        "WHERE rowid=(SELECT id FROM history_search_rows WHERE url=new.url);"
+        "END;"
+        "CREATE TRIGGER IF NOT EXISTS history_fts_delete AFTER DELETE ON history BEGIN "
+        "DELETE FROM history_fts WHERE rowid=(SELECT id FROM history_search_rows WHERE url=old.url);"
+        "DELETE FROM history_search_rows WHERE url=old.url;"
+        "END;"
+        "COMMIT;");
+}
+
+static gboolean prune_history(gpointer) {
+    // Limit each idle pass to keep the main loop responsive during pruning.
+    if (exec_sql("DELETE FROM history WHERE url IN ("
+                 "SELECT url FROM history ORDER BY last_visit DESC LIMIT 500 OFFSET 50000);") &&
+        sqlite3_changes(db) == 500)
+        return G_SOURCE_CONTINUE;
+    history_prune_source = 0;
+    return G_SOURCE_REMOVE;
+}
+
 bool history_init(const gchar *database_path) {
     history_close();
 
@@ -98,6 +138,7 @@ bool history_init(const gchar *database_path) {
                   "search_text TEXT NOT NULL DEFAULT ''"
                   ") WITHOUT ROWID;") ||
         !exec_sql("CREATE INDEX IF NOT EXISTS history_last_visit ON history(last_visit DESC);") ||
+        !exec_sql("CREATE INDEX IF NOT EXISTS history_host_visit ON history(host,last_visit DESC);") ||
         !exec_sql("CREATE TABLE IF NOT EXISTS bookmarks("
                   "url TEXT PRIMARY KEY,"
                   "title TEXT NOT NULL DEFAULT '',"
@@ -107,7 +148,8 @@ bool history_init(const gchar *database_path) {
         !exec_sql("CREATE TABLE IF NOT EXISTS pinned_links("
                   "url TEXT PRIMARY KEY,"
                   "title TEXT NOT NULL DEFAULT '',"
-                  "position INTEGER NOT NULL"
+                  "position INTEGER NOT NULL,"
+                  "added_at INTEGER NOT NULL DEFAULT 0"
                   ") WITHOUT ROWID;") ||
         !exec_sql("CREATE TABLE IF NOT EXISTS sync_deletions("
                   "kind TEXT NOT NULL,"
@@ -117,6 +159,15 @@ bool history_init(const gchar *database_path) {
                   ") WITHOUT ROWID;")) {
         history_close();
         return false;
+    }
+
+    // Existing databases predate added_at; old pins keep 0 so a pending
+    // tombstone still wins over a pin that was never re-added.
+    if (!table_has_column("pinned_links", "added_at")) {
+        if (!exec_sql("ALTER TABLE pinned_links ADD COLUMN added_at INTEGER NOT NULL DEFAULT 0;")) {
+            history_close();
+            return false;
+        }
     }
 
     // Existing databases predate search_text; backfill it once, then let the
@@ -133,14 +184,19 @@ bool history_init(const gchar *database_path) {
                   "END;") ||
         !exec_sql("CREATE TRIGGER IF NOT EXISTS history_search_update AFTER UPDATE OF url,title ON history BEGIN "
                   "UPDATE history SET search_text=lower(new.url || ' ' || new.title) WHERE url=new.url;"
-                  "END;")) {
+                  "END;") || !init_history_search()) {
         history_close();
         return false;
     }
+    history_prune_source = g_idle_add(prune_history, nullptr);
     return true;
 }
 
 void history_close() {
+    if (history_prune_source) {
+        g_source_remove(history_prune_source);
+        history_prune_source = 0;
+    }
     if (db) {
         sqlite3_close(db);
         db = nullptr;
@@ -226,8 +282,6 @@ std::vector<HistoryEntry> history_recent(int limit) {
     return entries;
 }
 
-// shortcut: full scan over the pre-lowered search_text column. Fine for tens of
-// thousands of rows; replace with an FTS5 index if libraries grow beyond that.
 std::vector<HistoryEntry> history_completions(const gchar *text, int limit) {
     std::vector<HistoryEntry> matches;
     if (!db || !text || !*text)
@@ -236,16 +290,34 @@ std::vector<HistoryEntry> history_completions(const gchar *text, int limit) {
     int max_entries = capped_limit(limit);
     std::unordered_set<std::string> seen;
 
-    // search_text is kept lowercased by triggers, so the query avoids two
-    // lower() calls per row. It is still a scan; see the shortcut note below.
+    // FTS5 requires at least three characters. Keep short completions and
+    // use instr to preserve the original ASCII case-folding semantics.
+    bool indexed = g_utf8_validate(text, -1, nullptr) && g_utf8_strlen(text, -1) >= 3;
+    std::string phrase(1, '"');
+    if (indexed) {
+        for (const char *p = text; *p; ++p) {
+            if (*p == '"')
+                phrase += '"';
+            phrase += *p;
+        }
+        phrase += '"';
+    }
+
     sqlite3_stmt *stmt = nullptr;
-    const char *history_sql =
+    const char *history_sql = indexed ?
+        "SELECT h.url,title,host,last_visit,visit_count FROM history_fts "
+        "JOIN history_search_rows AS r ON r.id=history_fts.rowid JOIN history AS h ON h.url=r.url "
+        "WHERE history_fts MATCH ?3 AND instr(h.search_text,lower(?1))>0 "
+        "ORDER BY CASE WHEN instr(h.search_text,lower(?1))=1 THEN 0 ELSE 1 END,"
+        "visit_count DESC,last_visit DESC,h.url LIMIT ?2" :
         "SELECT url,title,host,last_visit,visit_count FROM history "
-        "WHERE instr(search_text, lower(?1))>0 "
-        "ORDER BY CASE WHEN instr(search_text, lower(?1))=1 THEN 0 ELSE 1 END,"
-        "visit_count DESC, last_visit DESC LIMIT ?2";
+        "WHERE instr(search_text,lower(?1))>0 "
+        "ORDER BY CASE WHEN instr(search_text,lower(?1))=1 THEN 0 ELSE 1 END,"
+        "visit_count DESC,last_visit DESC,url LIMIT ?2";
     if (sqlite3_prepare_v2(db, history_sql, -1, &stmt, nullptr) == SQLITE_OK) {
         sqlite3_bind_text(stmt, 1, text, -1, SQLITE_TRANSIENT);
+        if (indexed)
+            sqlite3_bind_text(stmt, 3, phrase.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_int(stmt, 2, max_entries);
         while ((int)matches.size() < max_entries && sqlite3_step(stmt) == SQLITE_ROW) {
             HistoryEntry entry = read_entry(stmt);
@@ -288,11 +360,11 @@ void history_delete_url(const gchar *url) {
         sync_record_deletion("history", url, now);
 }
 
-void history_import_entry(const gchar *url, const gchar *title, gint64 last_visit, int visit_count) {
+bool history_import_entry(const gchar *url, const gchar *title, gint64 last_visit, int visit_count) {
     if (!db || !url || !*url)
-        return;
+        return false;
     if (g_str_has_prefix(url, "kite:") || g_str_has_prefix(url, "about:"))
-        return;
+        return true;
 
     static const char *sql =
         "INSERT INTO history(url,title,host,last_visit,visit_count) VALUES(?1,?2,?3,?4,?5) "
@@ -303,7 +375,7 @@ void history_import_entry(const gchar *url, const gchar *title, gint64 last_visi
         "visit_count=MAX(history.visit_count,excluded.visit_count)";
     sqlite3_stmt *stmt = nullptr;
     if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK)
-        return;
+        return false;
 
     std::string host = url_host(url);
     sqlite3_bind_text(stmt, 1, url, -1, SQLITE_TRANSIENT);
@@ -311,8 +383,9 @@ void history_import_entry(const gchar *url, const gchar *title, gint64 last_visi
     sqlite3_bind_text(stmt, 3, host.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(stmt, 4, last_visit > 0 ? last_visit : g_get_real_time());
     sqlite3_bind_int(stmt, 5, visit_count > 0 ? visit_count : 1);
-    sqlite3_step(stmt);
+    bool ok = sqlite3_step(stmt) == SQLITE_DONE;
     sqlite3_finalize(stmt);
+    return ok;
 }
 
 void history_clear() {
@@ -406,7 +479,7 @@ std::vector<PinnedLink> pinned_links_list() {
         return links;
 
     sqlite3_stmt *stmt = nullptr;
-    const char *sql = "SELECT url,title FROM pinned_links ORDER BY position ASC, url ASC LIMIT ?1";
+    const char *sql = "SELECT url,title,added_at FROM pinned_links ORDER BY position ASC, url ASC LIMIT ?1";
     if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK)
         return links;
     sqlite3_bind_int(stmt, 1, KITE_MAX_PINNED_LINKS);
@@ -417,6 +490,7 @@ std::vector<PinnedLink> pinned_links_list() {
         PinnedLink link;
         link.url = url ? (const char *)url : "";
         link.title = title ? (const char *)title : "";
+        link.added_at = sqlite3_column_int64(stmt, 2);
         if (!link.url.empty())
             links.push_back(link);
     }
@@ -448,9 +522,11 @@ bool pinned_link_exists(const gchar *url) {
     return exists;
 }
 
-bool pinned_link_add(const gchar *url, const gchar *title) {
+bool pinned_link_add(const gchar *url, const gchar *title, gint64 added_at) {
     if (!db || !url || !*url)
         return false;
+    if (added_at <= 0)
+        added_at = g_get_real_time();
 
     if (pinned_link_exists(url)) {
         sqlite3_stmt *stmt = nullptr;
@@ -471,12 +547,13 @@ bool pinned_link_add(const gchar *url, const gchar *title) {
 
     sqlite3_stmt *stmt = nullptr;
     const char *sql =
-        "INSERT INTO pinned_links(url,title,position) VALUES(?1,?2,"
-        "(SELECT COALESCE(MAX(position),-1)+1 FROM pinned_links))";
+        "INSERT INTO pinned_links(url,title,position,added_at) VALUES(?1,?2,"
+        "(SELECT COALESCE(MAX(position),-1)+1 FROM pinned_links),?3)";
     if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK)
         return false;
     sqlite3_bind_text(stmt, 1, url, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 2, title ? title : "", -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 3, added_at);
     bool ok = sqlite3_step(stmt) == SQLITE_DONE;
     sqlite3_finalize(stmt);
     if (ok)
@@ -528,6 +605,13 @@ gint64 history_last_visit(const gchar *url) {
     gint64 last_visit = 0;
     if (!query_timestamp("SELECT last_visit FROM history WHERE url=?1", url, &last_visit))
         return 0;
+    return last_visit;
+}
+
+gint64 history_last_host_visit(const gchar *host) {
+    gint64 last_visit = 0;
+    query_timestamp("SELECT last_visit FROM history WHERE host=?1 ORDER BY last_visit DESC LIMIT 1",
+                    host, &last_visit);
     return last_visit;
 }
 
@@ -624,6 +708,12 @@ void sync_apply_deletion(const gchar *kind, const gchar *url, gint64 deleted_at)
             return;
         delete_matching("DELETE FROM bookmarks WHERE url=?1", url);
     } else if (g_strcmp0(kind, "pin") == 0) {
+        gint64 added = 0;
+        if (query_timestamp("SELECT added_at FROM pinned_links WHERE url=?1", url, &added) &&
+            added > deleted_at) {
+            sync_clear_deletion("pin", url);
+            return;
+        }
         delete_matching("DELETE FROM pinned_links WHERE url=?1", url);
     } else if (g_strcmp0(kind, "history") == 0) {
         if (g_strcmp0(url, "*") == 0) {

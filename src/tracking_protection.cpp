@@ -6,22 +6,17 @@
 #include "adblock.h"
 #include "settings.h"
 
-// Keep the tracking-parameter names in sync with is_tracking_param() in
-// url_utils.cpp. Link clicks are rewritten before the default navigation runs.
-static const char tracking_script[] =
+#include "tracking_params.inc"
+
+#include <string>
+
+static const std::string tracking_script =
     "(function() {\n"
     "  if (window.__kiteTrackingGuard) return;\n"
     "  window.__kiteTrackingGuard = true;\n"
-    "  var names = new Set([\n"
-    "    'fbclid', 'gclid', 'dclid', 'gclsrc', 'wbraid', 'gbraid', 'gad_source',\n"
-    "    'msclkid', 'mc_cid', 'mc_eid', 'mkt_tok', 'igshid', 'twclid', 'ttclid',\n"
-    "    'yclid', 'srsltid', '_hsenc', '_hsmi', '__hssc', '__hstc', '__hsfp',\n"
-    "    'oly_anon_id', 'oly_enc_id', 'vero_id', 'vero_conv', 'wickedid', '_ga',\n"
-    "    '_gl', 'ref_src', 'ref_url', '__twitter_impression', 'guccounter',\n"
-    "    'guce_referrer', 'guce_referrer_sig', 'spm', 'openstat', '_openstat',\n"
-    "    'pk_campaign', 'pk_kwd', 'pk_source', 'pk_medium'\n"
-    "  ]);\n"
-    "  var prefixes = ['utm_', 'hsa_', 'mtm_'];\n"
+    "  var rules = " + std::string(kTrackingParamsJson) + ";\n"
+    "  var names = new Set(rules.exact_names);\n"
+    "  var prefixes = rules.prefixes;\n"
     "  function isTracking(name) {\n"
     "    var lower = name.toLowerCase();\n"
     "    if (names.has(lower)) return true;\n"
@@ -70,7 +65,7 @@ static void add_tracking_script() {
     if (tracking_script_handle)
         return;
     tracking_script_handle = webkit_user_script_new(
-        tracking_script, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, nullptr,
+        tracking_script.c_str(), WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END, nullptr,
         nullptr);
     adblock_add_script_to_all(tracking_script_handle);
 }

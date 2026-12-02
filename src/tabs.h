@@ -21,6 +21,8 @@ void create_new_tab(const gchar *url);
 void create_incognito_tab(const gchar *url);
 void close_tab(WebKitWebView *web_view);
 void reopen_last_closed_tab();
+void session_snapshot_saved(bool success);
+bool session_snapshot_pending();
 
 int tab_id_for_webview(WebKitWebView *web_view);
 WebKitWebView *tab_webview_for_id(int id);

@@ -1,9 +1,15 @@
+#include "avatar_colors_gen.h"
 #include "profile.h"
 
 #include <glib/gstdio.h>
 
 #include <algorithm>
 #include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 namespace {
 
@@ -16,24 +22,76 @@ std::string current_id = kDefaultProfileId;
 std::string current_name = kDefaultProfileName;
 std::string guest_root;
 bool guest_active = false;
+int profile_lock_fd = -1;
 
-struct AvatarColor {
-    double red;
-    double green;
-    double blue;
-};
+bool process_exists(gint64 pid) {
+    return pid > 0 && pid <= G_MAXINT && (kill((pid_t)pid, 0) == 0 || errno != ESRCH);
+}
 
-// Keep this palette in sync with the avatar-color-* CSS classes.
-constexpr AvatarColor kAvatarColors[] = {
-    {0.10, 0.45, 0.91}, // blue
-    {0.85, 0.27, 0.22}, // red
-    {0.18, 0.65, 0.38}, // green
-    {0.85, 0.55, 0.10}, // amber
-    {0.55, 0.35, 0.86}, // purple
-    {0.05, 0.62, 0.66}, // teal
-    {0.90, 0.35, 0.55}, // pink
-    {0.45, 0.50, 0.56}, // slate
-};
+int lock_profile_directory(const std::string &directory, std::string *error, bool create = true) {
+    std::string path = directory + "/profile.lock";
+    int flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+    int fd = g_open(path.c_str(), create ? flags | O_CREAT : flags, 0600);
+    if (fd < 0) {
+        if (error)
+            *error = g_strerror(errno);
+        return -1;
+    }
+
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        if (error)
+            *error = errno == EWOULDBLOCK ? "Profile in use by another Kite window" : g_strerror(errno);
+        close(fd);
+        return -1;
+    }
+
+    // A deletion may have unlinked the file between open and flock.
+    GStatBuf opened{}, current{};
+    if (fstat(fd, &opened) != 0 || g_lstat(path.c_str(), &current) != 0 ||
+        !S_ISREG(opened.st_mode) || opened.st_ino != current.st_ino || opened.st_dev != current.st_dev) {
+        if (error)
+            *error = "Could not lock the profile directory.";
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+void clear_stale_profile_lock(const std::string &directory) {
+    std::string path = directory + "/profile.lock";
+    GStatBuf st{};
+    const gint64 cutoff = g_get_real_time() / G_USEC_PER_SEC - 60 * 60;
+    if (g_lstat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_mtime >= cutoff)
+        return;
+
+    int fd = lock_profile_directory(directory, nullptr, false);
+    if (fd < 0)
+        return;
+    char record[64]{};
+    if (read(fd, record, sizeof(record) - 1) > 0) {
+        char *end = nullptr;
+        gint64 pid = g_ascii_strtoll(record, &end, 10);
+        gint64 timestamp = g_ascii_strtoll(end, nullptr, 10);
+        if (pid > 0 && timestamp > 0 && timestamp < cutoff && !process_exists(pid)) {
+            // Keep the inode in place so a process that has opened it can
+            // still acquire the same lock.
+            if (ftruncate(fd, 0) != 0)
+                g_printerr("[Kite] Could not clear stale profile lock: %s\n", g_strerror(errno));
+        }
+    }
+    close(fd);
+}
+
+void mark_profile_lock(int fd) {
+    // The kernel releases the lock on exit or crash. Refresh the metadata
+    // under the lock, including stale records from a dead owner.
+    gchar *record = g_strdup_printf("%ld %" G_GINT64_FORMAT "\n", (long)getpid(),
+                                    g_get_real_time() / G_USEC_PER_SEC);
+    if (ftruncate(fd, 0) != 0 || write(fd, record, strlen(record)) != (ssize_t)strlen(record))
+        g_printerr("[Kite] Could not write profile lock metadata: %s\n", g_strerror(errno));
+    g_free(record);
+}
+
 constexpr int kAvatarColorCount = (int)(sizeof(kAvatarColors) / sizeof(kAvatarColors[0]));
 
 gchar *cached_data_dir = nullptr;
@@ -260,7 +318,7 @@ bool save_registry(const Registry &registry, std::string *error) {
     return ok;
 }
 
-bool remove_tree(const gchar *path, std::string *error) {
+bool remove_tree(const gchar *path, std::string *error, bool keep_lock = false) {
     if (!g_file_test(path, G_FILE_TEST_EXISTS))
         return true;
 
@@ -274,6 +332,8 @@ bool remove_tree(const gchar *path, std::string *error) {
     bool ok = true;
     const gchar *name = nullptr;
     while (ok && (name = g_dir_read_name(dir))) {
+        if (keep_lock && g_str_equal(name, "profile.lock"))
+            continue;
         gchar *child = g_build_filename(path, name, nullptr);
         if (g_file_test(child, G_FILE_TEST_IS_DIR) && !g_file_test(child, G_FILE_TEST_IS_SYMLINK))
             ok = remove_tree(child, error);
@@ -285,12 +345,47 @@ bool remove_tree(const gchar *path, std::string *error) {
         g_free(child);
     }
     g_dir_close(dir);
-    if (ok && g_rmdir(path) != 0) {
+    if (ok && !keep_lock && g_rmdir(path) != 0) {
         if (error)
             *error = g_strerror(errno);
         ok = false;
     }
     return ok;
+}
+
+void cleanup_stale_guests() {
+    const gint64 cutoff = g_get_real_time() / G_USEC_PER_SEC - 24 * 60 * 60;
+    const std::string roots[] = {"/tmp", g_get_tmp_dir(), base_cache_path(), g_get_user_runtime_dir()};
+    for (const auto &root : roots) {
+        GDir *dir = g_dir_open(root.c_str(), 0, nullptr);
+        if (!dir)
+            continue;
+        while (const gchar *name = g_dir_read_name(dir)) {
+            if (!g_str_has_prefix(name, "kite-guest-"))
+                continue;
+            std::string path = root + "/" + name;
+            GStatBuf st{};
+            if (g_lstat(path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) ||
+                st.st_uid != getuid() || st.st_mtime >= cutoff)
+                continue;
+
+            std::string pid_path = path + "/.pid";
+            gchar *record = nullptr;
+            if (g_lstat(pid_path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size <= 64 &&
+                g_file_get_contents(pid_path.c_str(), &record, nullptr, nullptr)) {
+                gint64 pid = g_ascii_strtoll(record, nullptr, 10);
+                g_free(record);
+                if (process_exists(pid))
+                    continue;
+            }
+            int fd = lock_profile_directory(path, nullptr);
+            if (fd >= 0) {
+                remove_tree(path.c_str(), nullptr);
+                close(fd);
+            }
+        }
+        g_dir_close(dir);
+    }
 }
 
 void ensure_directory(const gchar *path) {
@@ -325,28 +420,47 @@ std::string read_active_marker() {
 
 } // namespace
 
-void profile_init(const gchar *requested_id) {
-    if (current_id == kGuestProfileId)
-        profile_cleanup_guest();
-
+bool profile_init(const gchar *requested_id, std::string *error) {
     std::string wanted = requested_id ? requested_id : "";
     if (wanted.empty())
         wanted = read_active_marker();
 
     if (wanted == kGuestProfileId) {
-        profile_init_guest();
-        return;
+        return profile_init_guest(error);
     }
 
+    cleanup_stale_guests();
     Registry registry = load_registry();
-    if (!wanted.empty() && valid_profile_id(wanted) && registry.exists(wanted)) {
-        current_id = wanted;
-    } else {
+    for (const auto &profile : registry.profiles)
+        clear_stale_profile_lock(profile_subdir(base_data_path(), profile.id));
+    if (wanted.empty() || !valid_profile_id(wanted) || !registry.exists(wanted)) {
         if (!wanted.empty())
             g_printerr("[Kite] Profile \"%s\" does not exist; using the default profile.\n", wanted.c_str());
-        current_id = kDefaultProfileId;
+        wanted = kDefaultProfileId;
     }
 
+    if (profile_lock_fd < 0 || current_id != wanted) {
+        std::string data = profile_subdir(base_data_path(), wanted);
+        ensure_directory(data.c_str());
+        int fd = lock_profile_directory(data, error);
+        if (fd < 0)
+            return false;
+        registry = load_registry();
+        if (!registry.exists(wanted)) {
+            close(fd);
+            if (error)
+                *error = "Unknown profile.";
+            return false;
+        }
+        mark_profile_lock(fd);
+        if (guest_active)
+            profile_cleanup_guest();
+        else if (profile_lock_fd >= 0)
+            close(profile_lock_fd);
+        profile_lock_fd = fd;
+    }
+
+    current_id = wanted;
     ProfileInfo *selected = registry.find(current_id);
     current_name = selected && !selected->name.empty() ? selected->name : current_id;
     rebuild_cached_paths();
@@ -366,24 +480,45 @@ void profile_init(const gchar *requested_id) {
     g_free(path);
     if (registry_missing)
         save_registry(registry, nullptr);
+    return true;
 }
 
-void profile_init_guest() {
-    if (!guest_root.empty()) {
-        std::string previous = guest_root;
-        guest_root.clear();
-        remove_tree(previous.c_str(), nullptr);
-    }
-
+bool profile_init_guest(std::string *message) {
+    cleanup_stale_guests();
     GError *error = nullptr;
     gchar *root = g_dir_make_tmp("kite-guest-XXXXXX", &error);
     if (!root) {
         g_clear_error(&error);
-        gchar *fallback =
-            g_strdup_printf("%s/kite-guest-%08x", g_get_user_runtime_dir(), g_random_int());
-        root = fallback;
+        std::string fallback = std::string(g_get_user_runtime_dir()) + "/kite-guest-XXXXXX";
+        root = g_strdup(fallback.c_str());
+        if (!g_mkdtemp(root)) {
+            if (message)
+                *message = g_strerror(errno);
+            g_free(root);
+            return false;
+        }
     }
 
+    int fd = lock_profile_directory(root, message);
+    std::string pid_path = std::string(root) + "/.pid";
+    std::string pid = std::to_string(getpid()) + "\n";
+    if (fd < 0 || !g_file_set_contents(pid_path.c_str(), pid.c_str(), -1, &error)) {
+        if (error && message)
+            *message = error->message;
+        g_clear_error(&error);
+        remove_tree(root, nullptr);
+        if (fd >= 0)
+            close(fd);
+        g_free(root);
+        return false;
+    }
+
+    mark_profile_lock(fd);
+    if (guest_active)
+        profile_cleanup_guest();
+    else if (profile_lock_fd >= 0)
+        close(profile_lock_fd);
+    profile_lock_fd = fd;
     guest_root = root;
     g_free(root);
     guest_active = true;
@@ -399,6 +534,7 @@ void profile_init_guest() {
     ensure_directory(cached_webkit_cache_dir);
 
     g_printerr("[Kite] Using a temporary guest profile at %s\n", guest_root.c_str());
+    return true;
 }
 
 bool profile_is_guest() {
@@ -409,6 +545,8 @@ void profile_cleanup_guest() {
     if (!guest_root.empty()) {
         remove_tree(guest_root.c_str(), nullptr);
         guest_root.clear();
+        close(profile_lock_fd);
+        profile_lock_fd = -1;
     }
     guest_active = false;
     clear_cached_paths();
@@ -460,7 +598,7 @@ int profile_avatar_color(const std::string &id) {
 
 void profile_avatar_rgb(const std::string &id, double *red, double *green, double *blue) {
     int index = profile_avatar_color(id);
-    AvatarColor color = index < 0 ? AvatarColor{0.45, 0.50, 0.56} : kAvatarColors[index];
+    AvatarColor color = index < 0 ? kGuestAvatarColor : kAvatarColors[index];
     if (red)
         *red = color.red;
     if (green)
@@ -585,18 +723,22 @@ bool profile_delete(const gchar *id, std::string *error) {
     std::string data = profile_subdir(base_data_path(), id);
     std::string config = profile_subdir(base_config_path(), id);
     std::string cache = profile_subdir(base_cache_path(), id);
-    std::string remove_error;
-    if (!remove_tree(data.c_str(), &remove_error) || !remove_tree(config.c_str(), &remove_error) ||
-        !remove_tree(cache.c_str(), &remove_error)) {
-        if (error)
-            *error = remove_error.empty() ? "Could not remove the profile directory." : remove_error;
+    ensure_directory(data.c_str());
+    int fd = lock_profile_directory(data, error);
+    if (fd < 0)
         return false;
-    }
 
-    auto end = std::remove_if(registry.profiles.begin(), registry.profiles.end(),
-                              [id](const ProfileInfo &profile) { return profile.id == id; });
-    registry.profiles.erase(end, registry.profiles.end());
-    return save_registry(registry, error);
+    // Keep the lock inode in place until the profile is gone from the registry.
+    bool ok = remove_tree(config.c_str(), error) && remove_tree(cache.c_str(), error) &&
+              remove_tree(data.c_str(), error, true);
+    if (ok) {
+        auto end = std::remove_if(registry.profiles.begin(), registry.profiles.end(),
+                                  [id](const ProfileInfo &profile) { return profile.id == id; });
+        registry.profiles.erase(end, registry.profiles.end());
+        ok = save_registry(registry, error) && remove_tree(data.c_str(), error);
+    }
+    close(fd);
+    return ok;
 }
 
 bool profile_switch(const gchar *id) {

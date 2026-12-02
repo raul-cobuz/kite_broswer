@@ -122,6 +122,23 @@ int main() {
     check(bookmark_exists("https://example.com/a"), "clearing history keeps bookmarks");
     check(pinned_links_count() == KITE_MAX_PINNED_LINKS, "clearing history keeps pinned links");
 
+    check(history_transaction_begin(), "begin performance fixture batch");
+    for (int i = 0; i < 1000; i++) {
+        std::string url = "https://bulk.test/item/" + std::to_string(i);
+        check(history_import_entry(url.c_str(), i == 999 ? "needle \"quoted\"" : "Filler", i + 1, 1),
+              "import indexed fixture");
+    }
+    check(history_transaction_commit(), "commit performance fixture batch");
+    gint64 started = g_get_monotonic_time();
+    entries = history_completions("NEEDLE \"quoted\"", 10);
+    check(g_get_monotonic_time() - started < 50 * 1000, "indexed completion takes under 50 ms");
+    check(entries.size() == 1 && entries[0].url == "https://bulk.test/item/999",
+          "indexed completion handles case and quotes literally");
+    check(!history_completions("bu", 10).empty(), "two-character completion still works");
+    history_delete_url("https://bulk.test/item/999");
+    check(history_completions("needle", 10).empty(), "deletions update the index");
+    history_clear();
+
     history_record_visit("https://persisted.test/", "Persisted");
     check(bookmark_add("https://saved.test/", "Saved"), "second bookmark added");
     history_close();
@@ -142,12 +159,19 @@ int main() {
                      "CREATE TABLE history("
                      "url TEXT PRIMARY KEY,title TEXT NOT NULL DEFAULT '',host TEXT NOT NULL DEFAULT '',"
                      "last_visit INTEGER NOT NULL,visit_count INTEGER NOT NULL DEFAULT 1) WITHOUT ROWID;"
-                     "INSERT INTO history VALUES('https://legacy.test/','Legacy title','legacy.test',1,1);",
+                     "INSERT INTO history VALUES('https://legacy.test/','Legacy title','legacy.test',1,1);"
+                     "WITH RECURSIVE seq(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM seq WHERE i<50002) "
+                     "INSERT INTO history SELECT 'https://prune.test/' || i,'','prune.test',i,1 FROM seq;",
                      nullptr, nullptr, nullptr);
         sqlite3_close(old_db);
         check(history_init(old_path), "old database migrates");
         entries = history_completions("legacy", 10);
         check(find_entry(entries, "https://legacy.test/") != nullptr, "migrated rows are searchable");
+        while (g_main_context_iteration(nullptr, FALSE)) {}
+        check(history_recent(50003).size() == 50000, "startup idle pass caps history at 50,000 rows");
+        check(history_completions("legacy", 10).empty(), "pruning removes the oldest row from the index");
+        check(history_last_visit("https://prune.test/50002") == 50002, "pruning keeps the newest row");
+        check(!sync_get_deletion("history", "https://legacy.test/", nullptr), "pruning creates no tombstone");
         history_close();
     } else {
         check(false, "old database created");

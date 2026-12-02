@@ -13,5 +13,9 @@ struct SessionState {
 
 // Reads/writes ~/.config/kite/session.ini.
 bool session_load(SessionState *state);
-void session_save(const SessionState &state);
-void session_clear();
+bool session_save(const SessionState &state);
+bool session_clear();
+
+// Returns true if the previous process left an open-session marker.
+bool session_begin();
+void session_end();

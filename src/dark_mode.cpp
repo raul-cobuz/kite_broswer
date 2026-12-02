@@ -42,8 +42,12 @@ static const char *DARK_MODE_JS = R"JS(
   var trackedElements = new Set();
   var observer = null;
   var enabled = false;
+  var MAX_QUEUE = 5000;
   var queue = [];
-  var scheduled = false;
+  var queueCapped = false;
+  var debounceTimer = null;
+  var frame = null;
+  var manageWholePage = false;
 
   function mediaList(query, matches) {
     return {
@@ -247,30 +251,50 @@ static const char *DARK_MODE_JS = R"JS(
     }
   }
 
-  function enqueueTree(root) {
-    if (!enabled || !root || root.nodeType !== 1) return;
-    queue.push(root);
-    if (root.querySelectorAll) {
-      var nodes = root.querySelectorAll('*');
-      for (var i = 0; i < nodes.length; i++) queue.push(nodes[i]);
+  function enqueueNode(node) {
+    if (queue.length >= MAX_QUEUE) {
+      if (!queueCapped) console.warn('Kite dark mode: queue capped');
+      queueCapped = true;
+      return false;
     }
-    schedule();
+    queue.push(node);
+    return true;
+  }
+
+  function enqueueTree(root) {
+    if (!root || root.nodeType !== 1 || !enqueueNode(root)) return;
+    var walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+    for (var node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (!enqueueNode(node)) break;
+    }
+  }
+
+  function runQueue() {
+    debounceTimer = null;
+    frame = null;
+    if (!enabled || document.hidden) return;
+    var started = Date.now();
+    while (queue.length && Date.now() - started < 14) {
+      var node = queue.shift();
+      if (node.isConnected) processElement(node);
+    }
+    if (queue.length) frame = window.requestAnimationFrame(runQueue);
+    else queueCapped = false;
   }
 
   function schedule() {
-    if (scheduled || !enabled) return;
-    scheduled = true;
-    var run = function () {
-      scheduled = false;
-      var started = Date.now();
-      while (queue.length && Date.now() - started < 14) {
-        var node = queue.shift();
-        if (node && node.isConnected) processElement(node);
-      }
-      if (queue.length) schedule();
-    };
-    if (window.requestAnimationFrame) window.requestAnimationFrame(run);
-    else window.setTimeout(run, 0);
+    if (!enabled || document.hidden || !queue.length || frame !== null) return;
+    if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+    debounceTimer = window.setTimeout(runQueue, 100);
+  }
+
+  function clearQueue() {
+    if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+    if (frame !== null) window.cancelAnimationFrame(frame);
+    debounceTimer = null;
+    frame = null;
+    queue.length = 0;
+    queueCapped = false;
   }
 
   // Check body first: a dark html backdrop with a light body is still a light
@@ -349,21 +373,28 @@ static const char *DARK_MODE_JS = R"JS(
     installStyle(alreadyDark);
     document.documentElement.setAttribute('data-kite-dark', 'true');
 
-    if (!alreadyDark) enqueueTree(document.documentElement);
+    manageWholePage = !alreadyDark;
+    if (manageWholePage && !document.hidden) {
+      enqueueTree(document.documentElement);
+      schedule();
+    }
 
     observer = new MutationObserver(function (mutations) {
-      if (!enabled) return;
+      if (!enabled || document.hidden) return;
+      var previousLength = queue.length;
       for (var i = 0; i < mutations.length; i++) {
+        if (queue.length === MAX_QUEUE && queueCapped) break;
         var mutation = mutations[i];
         if (mutation.type === 'childList') {
           for (var j = 0; j < mutation.addedNodes.length; j++) {
             if (mutation.addedNodes[j].nodeType === 1) enqueueTree(mutation.addedNodes[j]);
+            if (queue.length === MAX_QUEUE && queueCapped) break;
           }
         } else if (mutation.type === 'attributes' && mutation.target) {
-          queue.push(mutation.target);
-          schedule();
+          enqueueNode(mutation.target);
         }
       }
+      if (queue.length > previousLength) schedule();
     });
     observer.observe(document.documentElement, {
       childList: true,
@@ -386,11 +417,13 @@ static const char *DARK_MODE_JS = R"JS(
 
   function disable() {
     enabled = false;
+    document.removeEventListener('DOMContentLoaded', start);
     if (observer) {
       observer.disconnect();
       observer = null;
     }
-    queue.length = 0;
+    clearQueue();
+    manageWholePage = false;
 
     var style = document.getElementById(STYLE_ID);
     if (style && style.parentNode) style.parentNode.removeChild(style);
@@ -410,6 +443,15 @@ static const char *DARK_MODE_JS = R"JS(
 
     if (originalMatchMedia) window.matchMedia = originalMatchMedia;
   }
+
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) {
+      clearQueue();
+    } else if (enabled && manageWholePage) {
+      enqueueTree(document.documentElement);
+      schedule();
+    }
+  });
 
   window.__kiteDarkMode = { enable: enable, disable: disable };
   enable();

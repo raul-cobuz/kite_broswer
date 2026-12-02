@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -17,6 +18,8 @@
 #include "tabs.h"
 
 namespace {
+
+constexpr size_t storage_quota_bytes = 5 * 1024 * 1024;
 
 struct ContentScriptSpec {
     std::vector<std::string> matches;
@@ -66,9 +69,6 @@ std::vector<BackgroundHost *> background_hosts;
 std::vector<RegisteredHandler> content_handlers;
 GHashTable *pending_replies = nullptr;
 guint request_counter = 0;
-
-void on_script_message(WebKitUserContentManager *manager, JSCValue *value, WebKitScriptMessageReply *reply,
-                       gpointer user_data);
 
 // ---------------------------------------------------------------------------
 // JSON helpers
@@ -532,6 +532,7 @@ const char *CHROME_SHIM = R"JS(
     };
   }
   chrome.storage = chrome.storage || {};
+  chrome.storage.QUOTA_BYTES = __KITE_QUOTA_BYTES__;
   chrome.storage.local = storageArea();
   // Kite's folder sync handles cross-device data; extension sync storage uses
   // the same local store.
@@ -703,6 +704,7 @@ std::string build_shim(const ExtensionInfo &info, const char *context_name) {
     permissions += "]";
 
     std::string source = CHROME_SHIM;
+    source = replace_token(source, "__KITE_QUOTA_BYTES__", std::to_string(storage_quota_bytes));
     source = replace_token(source, "__KITE_EXT_ID__", info.id);
     source = replace_token(source, "__KITE_HANDLER__", handler_name_for(info.id));
     source = replace_token(source, "__KITE_CONTEXT__", context_name);
@@ -882,16 +884,18 @@ JSCValue *load_storage(JSCContext *context, const std::string &id) {
     return new_object(context);
 }
 
-bool save_storage(const std::string &id, JSCValue *value) {
-    gchar *json = jsc_value_to_json(value, 0);
+std::string save_storage(const std::string &id, JSCValue *value) {
+    g_autofree gchar *json = jsc_value_to_json(value, 0);
     if (!json)
-        return false;
+        return error_reply("Could not serialize extension storage.");
+    size_t bytes = std::strlen(json);
+    if (bytes > storage_quota_bytes)
+        return error_reply("Extension storage quota exceeded (5 MB)");
     std::string path = storage_file_path(id);
-    bool ok = g_file_set_contents(path.c_str(), json, -1, nullptr);
-    g_free(json);
-    if (ok)
-        g_chmod(path.c_str(), 0600);
-    return ok;
+    if (!g_file_set_contents(path.c_str(), json, bytes, nullptr))
+        return error_reply("Could not save extension storage.");
+    g_chmod(path.c_str(), 0600);
+    return ok_reply("null");
 }
 
 void copy_keys(JSCValue *destination, JSCValue *source, const std::vector<std::string> &keys) {
@@ -940,9 +944,9 @@ std::string handle_storage(const ExtensionInfo &info, const std::string &type, J
     if (!has_permission(info, "storage"))
         return error_reply("The \"storage\" permission is required.");
 
-    JSCValue *root = load_storage(context, info.id);
-    JSCValue *keys = jsc_value_object_get_property(payload, "keys");
-    std::string result_json = "null";
+    g_autoptr(JSCValue) root = load_storage(context, info.id);
+    g_autoptr(JSCValue) keys = jsc_value_object_get_property(payload, "keys");
+
 
     if (type == "storage.get") {
         JSCValue *result = new_object(context);
@@ -956,8 +960,9 @@ std::string handle_storage(const ExtensionInfo &info, const std::string &type, J
         } else {
             copy_keys(result, root, requested_keys(keys));
         }
-        result_json = value_to_json(result);
+        std::string json = value_to_json(result);
         g_object_unref(result);
+        return ok_reply(json);
     } else if (type == "storage.set") {
         JSCValue *items = jsc_value_object_get_property(payload, "items");
         if (items && jsc_value_is_object(items)) {
@@ -975,34 +980,16 @@ std::string handle_storage(const ExtensionInfo &info, const std::string &type, J
         }
         if (items)
             g_object_unref(items);
-        if (!save_storage(info.id, root)) {
-            g_object_unref(root);
-            if (keys)
-                g_object_unref(keys);
-            return error_reply("Could not save extension storage.");
-        }
-        result_json = "null";
     } else if (type == "storage.remove") {
         for (const auto &key : requested_keys(keys))
             jsc_value_object_delete_property(root, key.c_str());
-        save_storage(info.id, root);
-        result_json = "null";
     } else if (type == "storage.clear") {
-        JSCValue *empty = new_object(context);
-        save_storage(info.id, empty);
-        g_object_unref(empty);
-        result_json = "null";
+        g_clear_object(&root);
+        root = new_object(context);
     } else {
-        g_object_unref(root);
-        if (keys)
-            g_object_unref(keys);
         return error_reply("Unknown storage operation.");
     }
-
-    if (keys)
-        g_object_unref(keys);
-    g_object_unref(root);
-    return ok_reply(result_json);
+    return save_storage(info.id, root);
 }
 
 // ---------------------------------------------------------------------------
@@ -1193,13 +1180,16 @@ std::string handle_notifications(const ExtensionInfo &info, const std::string &t
 // ---------------------------------------------------------------------------
 // Script message routing
 
-gboolean handle_api_message(JSCValue *value, WebKitScriptMessageReply *reply) {
+gboolean on_script_message(WebKitUserContentManager *, JSCValue *value, WebKitScriptMessageReply *reply,
+                           gpointer user_data) {
+    if (!value || !reply)
+        return FALSE;
+    const auto *extension_id = static_cast<const gchar *>(user_data);
     JSCContext *context = jsc_value_get_context(value);
     std::string type = json_string(value, "type");
-    std::string extension_id = json_string(value, "extensionId");
     std::string message_context = json_string(value, "context");
 
-    if (type.empty() || extension_id.empty())
+    if (type.empty() || json_string(value, "extensionId") != extension_id)
         return respond_error(reply, context, "Malformed extension API message.");
 
     ExtensionApiRoute route = extension_api_route(type);
@@ -1272,15 +1262,10 @@ gboolean handle_api_message(JSCValue *value, WebKitScriptMessageReply *reply) {
     return respond_error(reply, context, "Unknown extension API operation: " + type);
 }
 
-void on_script_message(WebKitUserContentManager *manager, JSCValue *value, WebKitScriptMessageReply *reply,
-                       gpointer user_data) {
-    (void)manager;
-    (void)user_data;
-    if (!value || !reply)
-        return;
-    JSCContext *context = jsc_value_get_context(value);
-    if (!handle_api_message(value, reply))
-        reply_json(reply, context, "{\"ok\":true,\"value\":null}");
+// Bind the storage namespace and other API calls to the registered extension.
+gulong connect_api_handler(WebKitUserContentManager *manager, const std::string &signal, const std::string &id) {
+    return g_signal_connect_data(manager, signal.c_str(), G_CALLBACK(on_script_message), g_strdup(id.c_str()),
+                                 [](gpointer data, GClosure *) { g_free(data); }, G_CONNECT_DEFAULT);
 }
 
 // ---------------------------------------------------------------------------
@@ -1498,7 +1483,7 @@ void create_background_host(ExtensionInfo &info) {
     }
 
     std::string signal_name = "script-message-with-reply-received::" + host->handler_name;
-    g_signal_connect(host->manager, signal_name.c_str(), G_CALLBACK(on_script_message), nullptr);
+    connect_api_handler(host->manager, signal_name, info.id);
     if (!webkit_user_content_manager_register_script_message_handler_with_reply(host->manager,
                                                                                 host->handler_name.c_str(), nullptr)) {
         g_printerr("[Kite] Could not register the %s background API bridge.\n", info.id.c_str());
@@ -1547,7 +1532,7 @@ void register_content_handler(const ExtensionInfo &info) {
     handler.name = handler_name_for(info.id);
     handler.world = world_name_for(info.id);
     std::string signal_name = "script-message-with-reply-received::" + handler.name;
-    handler.signal_id = g_signal_connect(manager, signal_name.c_str(), G_CALLBACK(on_script_message), nullptr);
+    handler.signal_id = connect_api_handler(manager, signal_name, info.id);
     if (!webkit_user_content_manager_register_script_message_handler_with_reply(
             manager, handler.name.c_str(), handler.world.c_str())) {
         if (handler.signal_id)
@@ -1567,36 +1552,8 @@ void inject_content_scripts(ExtensionInfo &info, const std::vector<ContentScript
     }
 
     std::string world = world_name_for(info.id);
-    bool has_javascript = false;
-    std::vector<std::string> union_allow;
-    bool union_allow_file = false;
-    for (const auto &spec : scripts) {
-        if (spec.js.empty())
-            continue;
-        has_javascript = true;
-        append_allowed_patterns(spec.matches, union_allow, union_allow_file);
-    }
-    std::sort(union_allow.begin(), union_allow.end());
-    union_allow.erase(std::unique(union_allow.begin(), union_allow.end()), union_allow.end());
-
-    if (has_javascript && !union_allow.empty()) {
-        std::vector<std::string> block = {"kite://*", "kite://*/*"};
-        if (!union_allow_file)
-            block.push_back("file:///*");
-        auto allow_list = cstr_list(union_allow);
-        auto block_list = cstr_list(block);
-
-        std::string shim = build_shim(info, "content");
-        WebKitUserScript *shim_script = webkit_user_script_new_for_world(
-            shim.c_str(), WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
-            world.c_str(), allow_list.data(), block_list.data());
-        if (shim_script) {
-            webkit_user_content_manager_add_script(manager, shim_script);
-            injected_scripts.push_back(shim_script);
-        }
-        register_content_handler(info);
-    }
-
+    std::string shim = build_shim(info, "content");
+    bool handler_registered = false;
     for (const auto &spec : scripts) {
         std::vector<std::string> allow;
         bool allow_file = false;
@@ -1618,6 +1575,20 @@ void inject_content_scripts(ExtensionInfo &info, const std::vector<ContentScript
         WebKitUserScriptInjectionTime injection_time =
             spec.run_at == "document_start" ? WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START
                                             : WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END;
+
+        // The bridge must use the same match patterns and frame scope as
+        // this manifest entry. Overlapping shims are idempotent per world.
+        if (!spec.js.empty()) {
+            if (!handler_registered) {
+                register_content_handler(info);
+                handler_registered = true;
+            }
+            WebKitUserScript *bridge = webkit_user_script_new_for_world(
+                shim.c_str(), frames, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
+                world.c_str(), allow_list.data(), block_list.data());
+            webkit_user_content_manager_add_script(manager, bridge);
+            injected_scripts.push_back(bridge);
+        }
 
         for (const auto &relative : spec.js) {
             std::string path;

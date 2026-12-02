@@ -3,16 +3,14 @@
 #include <gdk/gdkkeysyms.h>
 #include <gtk/gtk.h>
 
-#include <algorithm>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 #include "browser_window.h"
 #include "dark_mode.h"
 #include "find_bar.h"
 #include "kite_urls.h"
-#include "omnibox.h"
+#include "suggestions.h"
 #include "page_tools.h"
 #include "settings.h"
 #include "tabs.h"
@@ -42,17 +40,6 @@ struct PaletteWidgets {
 };
 
 PaletteWidgets palette;
-
-int match_score(const std::string &text, const std::string &needle, int prefix_score, int contains_score) {
-    if (needle.empty())
-        return contains_score;
-    std::string haystack = lower_ascii(text);
-    if (haystack.rfind(needle, 0) == 0)
-        return prefix_score;
-    if (haystack.find(needle) != std::string::npos)
-        return contains_score;
-    return 0;
-}
 
 void add_action(std::vector<CommandItem> &items, const char *id, const char *title, const char *detail) {
     CommandItem item;
@@ -163,21 +150,7 @@ std::vector<CommandItem> ranked_items(const std::string &query) {
     std::string needle = lower_ascii(query);
     WebKitWebView *active = get_active_webview();
     bool incognito = active && webview_is_incognito(active);
-    std::vector<std::pair<int, CommandItem>> ranked;
-    std::unordered_set<std::string> seen;
-
-    auto add = [&](const CommandItem &item, int score) {
-        std::string key;
-        if (item.kind == CommandKind::Tab)
-            key = "tab:" + std::to_string(item.tab_id);
-        else if (item.kind == CommandKind::Url)
-            key = "url:" + item.url;
-        else
-            key = "action:" + item.id;
-        if (!seen.insert(key).second)
-            return;
-        ranked.push_back({score, item});
-    };
+    std::vector<ScoredSuggestion<CommandItem>> candidates;
 
     for (const auto &tab : tabs_list()) {
         std::string title = tab.title.empty() ? tab.url : tab.title;
@@ -189,7 +162,7 @@ std::vector<CommandItem> ranked_items(const std::string &query) {
             item.tab_id = tab.id;
             item.title = title;
             item.detail = incognito ? "Open tab" : (tab.url.empty() ? "Open tab" : tab.url);
-            add(item, score + (tab.active ? 8 : 0));
+            candidates.push_back({item, score + (tab.active ? 8 : 0)});
         }
     }
 
@@ -197,7 +170,7 @@ std::vector<CommandItem> ranked_items(const std::string &query) {
         std::string haystack = action.title + " " + action.detail + " action";
         int score = match_score(haystack, needle, 110, 70);
         if (score > 0)
-            add(action, score);
+            candidates.push_back({action, score});
     }
 
     if (!incognito && !needle.empty()) {
@@ -211,22 +184,17 @@ std::vector<CommandItem> ranked_items(const std::string &query) {
             item.detail = std::string(omnibox_kind_label(suggestion.kind));
             if (!suggestion.url.empty() && suggestion.url != suggestion.title)
                 item.detail += " · " + suggestion.url;
-            add(item, 55 + match_score(item.title + " " + item.url, needle, 60, 35));
+            candidates.push_back({item, 55 + match_score(item.title + " " + item.url, needle, 60, 35)});
         }
     }
 
-    std::stable_sort(ranked.begin(), ranked.end(),
-                     [](const std::pair<int, CommandItem> &a, const std::pair<int, CommandItem> &b) {
-                         return a.first > b.first;
-                     });
-
-    std::vector<CommandItem> result;
-    for (const auto &entry : ranked) {
-        result.push_back(entry.second);
-        if (result.size() >= 40)
-            break;
-    }
-    return result;
+    return rank_suggestions(std::move(candidates), 40, [](const CommandItem &item) {
+        if (item.kind == CommandKind::Tab)
+            return "tab:" + std::to_string(item.tab_id);
+        if (item.kind == CommandKind::Url)
+            return "url:" + item.url;
+        return "action:" + item.id;
+    });
 }
 
 void clear_list() {

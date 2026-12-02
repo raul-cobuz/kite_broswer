@@ -1,5 +1,7 @@
 #include "sync.h"
 
+#include <algorithm>
+
 #include <glib/gstdio.h>
 #include <jsc/jsc.h>
 
@@ -210,6 +212,8 @@ bool sync_write_file(const gchar *path, bool include_settings, std::string *erro
         g_string_append_c(out, ',');
         append_bool_field(out, "google_fallback", settings_google_fallback());
         g_string_append_c(out, ',');
+        append_bool_field(out, "google_fallback_opt_in", settings_google_fallback());
+        g_string_append_c(out, ',');
         append_bool_field(out, "dark_mode", settings_dark_mode());
         g_string_append_c(out, ',');
         append_bool_field(out, "restore_session", settings_restore_session());
@@ -243,7 +247,8 @@ bool sync_write_file(const gchar *path, bool include_settings, std::string *erro
     return ok;
 }
 
-bool sync_merge_file(const gchar *path, bool include_settings, SyncResult *result, std::string *error) {
+bool sync_merge_file(const gchar *path, bool include_settings, SyncResult *result, std::string *error,
+                     SyncProgressCallback progress, gpointer progress_data) {
     SyncResult local_result;
     SyncResult &stats = result ? *result : local_result;
     stats = SyncResult();
@@ -281,11 +286,14 @@ bool sync_merge_file(const gchar *path, bool include_settings, SyncResult *resul
     }
 
     std::vector<SyncDeletion> file_deletions;
+    if (!history_transaction_begin()) {
+        if (error)
+            *error = "Could not start the sync transaction.";
+        g_object_unref(root);
+        g_object_unref(context);
+        return false;
+    }
     bool merge_ok = true;
-    // shortcut: helpers still prepare a statement per row. The per-row fsync
-    // dominates, so one transaction is the useful win; hoist the statements
-    // only if profiling says otherwise.
-    bool in_transaction = history_transaction_begin();
     JSCValue *deleted = jsc_value_object_get_property(root, "deleted");
     if (deleted && jsc_value_is_array(deleted)) {
         JSCValue *length_value = jsc_value_object_get_property(deleted, "length");
@@ -392,18 +400,25 @@ bool sync_merge_file(const gchar *path, bool include_settings, SyncResult *resul
     if (pins)
         g_object_unref(pins);
 
+    if (merge_ok)
+        merge_ok = history_transaction_commit();
+    if (!merge_ok)
+        history_transaction_rollback();
+
     JSCValue *history = jsc_value_object_get_property(root, "history");
-    if (history && jsc_value_is_array(history)) {
+    if (merge_ok && history && jsc_value_is_array(history)) {
         JSCValue *length_value = jsc_value_object_get_property(history, "length");
         int count = length_value ? jsc_value_to_int32(length_value) : 0;
         if (length_value)
             g_object_unref(length_value);
-        for (int i = 0; i < count; i++) {
+        gint64 wildcard_deleted_at = 0;
+        bool all_hidden = sync_get_deletion("history", "*", &wildcard_deleted_at);
+        auto import = [&](int i, int &imported) {
             JSCValue *entry = jsc_value_object_get_property_at_index(history, (guint)i);
             if (!entry || !jsc_value_is_object(entry)) {
                 if (entry)
                     g_object_unref(entry);
-                continue;
+                return true;
             }
             std::string url = json_string(entry, "url");
             std::string title = json_string(entry, "title");
@@ -413,30 +428,42 @@ bool sync_merge_file(const gchar *path, bool include_settings, SyncResult *resul
             json_number(entry, "visit_count", &visit_count);
             g_object_unref(entry);
             if (url.empty())
-                continue;
+                return true;
             gint64 deleted_at = 0;
-            gint64 wildcard_deleted_at = 0;
             bool hidden = sync_get_deletion("history", url.c_str(), &deleted_at);
-            bool all_hidden = sync_get_deletion("history", "*", &wildcard_deleted_at);
             gint64 cutoff = deleted_at > wildcard_deleted_at ? deleted_at : wildcard_deleted_at;
             if ((hidden || all_hidden) && (gint64)last_visit <= cutoff)
-                continue;
-            history_import_entry(url.c_str(), title.c_str(), (gint64)last_visit, (int)visit_count);
-            stats.history_added++;
+                return true;
+            if (!history_import_entry(url.c_str(), title.c_str(), (gint64)last_visit, (int)visit_count))
+                return false;
+            imported++;
+            return true;
+        };
+
+        constexpr int batch_size = 500;
+        for (int done = 0; merge_ok && done < count;) {
+            merge_ok = history_transaction_begin();
+            if (!merge_ok)
+                break;
+            int end = done + std::min(batch_size, count - done);
+            int imported = 0;
+            for (int i = done; merge_ok && i < end; i++)
+                merge_ok = import(i, imported);
+            if (merge_ok)
+                merge_ok = history_transaction_commit();
+            if (!merge_ok) {
+                history_transaction_rollback();
+                break;
+            }
+            stats.history_added += imported;
+            done = end;
+            if (progress)
+                progress("history", done, count, progress_data);
         }
     }
     if (history)
         g_object_unref(history);
 
-    if (in_transaction) {
-        if (merge_ok) {
-            merge_ok = history_transaction_commit();
-            if (!merge_ok)
-                history_transaction_rollback();
-        } else {
-            history_transaction_rollback();
-        }
-    }
     if (!merge_ok) {
         if (error)
             *error = "Could not merge the sync file.";
@@ -463,7 +490,9 @@ bool sync_merge_file(const gchar *path, bool include_settings, SyncResult *resul
                     settings_set_search_engine(search_engine.c_str());
                     stats.settings_applied = true;
                 }
-                if (json_bool(settings, "google_fallback", &value)) {
+                bool opted_in = false;
+                if (json_bool(settings, "google_fallback", &value) &&
+                    (!value || (json_bool(settings, "google_fallback_opt_in", &opted_in) && opted_in))) {
                     settings_set_google_fallback(value);
                     stats.settings_applied = true;
                 }
@@ -501,7 +530,8 @@ bool sync_merge_file(const gchar *path, bool include_settings, SyncResult *resul
     return true;
 }
 
-bool sync_run(const gchar *folder, bool include_settings, SyncResult *result, std::string *error) {
+bool sync_run(const gchar *folder, bool include_settings, SyncResult *result, std::string *error,
+                     SyncProgressCallback progress, gpointer progress_data) {
     if (!folder || !*folder) {
         if (error)
             *error = "Choose a sync folder first.";
@@ -520,7 +550,7 @@ bool sync_run(const gchar *folder, bool include_settings, SyncResult *result, st
     stats = SyncResult();
 
     if (g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
-        if (!sync_merge_file(path, include_settings, &stats, error)) {
+        if (!sync_merge_file(path, include_settings, &stats, error, progress, progress_data)) {
             g_free(path);
             return false;
         }

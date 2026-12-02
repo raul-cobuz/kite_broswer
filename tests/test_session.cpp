@@ -26,6 +26,7 @@ int main() {
     g_setenv("XDG_CONFIG_HOME", tmp, TRUE);
     session_clear();
 
+    check(!session_begin(), "clean startup");
     SessionState state;
     check(!session_load(&state), "missing session is not loaded");
 
@@ -37,6 +38,10 @@ int main() {
 
     gchar *session_file = g_build_filename(tmp, "kite", "session.ini", NULL);
     check(g_file_test(session_file, G_FILE_TEST_IS_REGULAR), "session file written");
+
+    check(session_begin(), "a saved checkpoint still detects an interrupted process");
+    session_end();
+    check(!session_begin(), "clean shutdown removes the marker");
 
     SessionState loaded;
     check(session_load(&loaded), "session loads");
@@ -78,6 +83,7 @@ int main() {
     check(!session_load(&loaded), "empty session is not loaded");
 
     session_clear();
+    session_end();
     g_free(session_file);
     gchar *kite_dir = g_build_filename(tmp, "kite", NULL);
     g_rmdir(kite_dir);

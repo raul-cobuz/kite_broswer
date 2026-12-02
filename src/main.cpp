@@ -1,3 +1,4 @@
+#include "avatar_colors_gen.h"
 #include <glib-unix.h>
 #include <gtk/gtk.h>
 #include <webkit2/webkit2.h>
@@ -15,6 +16,8 @@
 #include "privacy.h"
 #include "profile.h"
 #include "settings.h"
+#include "session.h"
+#include "tabs.h"
 #include "sync.h"
 #include "tracking_protection.h"
 
@@ -60,11 +63,15 @@ int main(int argc, char *argv[]) {
     g_set_application_name("Kite Browser");
     setup_kite_window_icon();
 
-    if (guest)
-        profile_init_guest();
-    else
-        profile_init(requested_profile);
+    std::string profile_error;
+    bool profile_ready = guest ? profile_init_guest(&profile_error)
+                               : profile_init(requested_profile, &profile_error);
     g_free(requested_profile);
+    if (!profile_ready) {
+        g_printerr("[Kite] %s\n", profile_error.c_str());
+        g_free(startup_url);
+        return 1;
+    }
 
     load_settings();
     history_init();
@@ -83,7 +90,7 @@ int main(int argc, char *argv[]) {
 
     save_settings();
 
-    static const char *BROWSER_CSS = R"CSS(
+    static const std::string BROWSER_CSS = std::string(R"CSS(
         window.kite-window { background-color: #f1f3f4; }
         .kite-toolbar {
             background-color: #f8f9fa;
@@ -208,15 +215,6 @@ int main(int argc, char *argv[]) {
             font-size: 10px;
             font-weight: 700;
         }
-        .kite-toolbar label.avatar-color-0 { background-color: #1a73e8; }
-        .kite-toolbar label.avatar-color-1 { background-color: #d93025; }
-        .kite-toolbar label.avatar-color-2 { background-color: #2e9e60; }
-        .kite-toolbar label.avatar-color-3 { background-color: #d98a10; }
-        .kite-toolbar label.avatar-color-4 { background-color: #8c59db; }
-        .kite-toolbar label.avatar-color-5 { background-color: #0d9eaa; }
-        .kite-toolbar label.avatar-color-6 { background-color: #e65a8b; }
-        .kite-toolbar label.avatar-color-7 { background-color: #737d89; }
-        .kite-toolbar label.avatar-guest { background-color: #6b7280; }
 
         /* Command palette */
         window.kite-command-window {
@@ -274,10 +272,10 @@ int main(int argc, char *argv[]) {
         window.kite-command-window.kite-dark .command-detail,
         window.kite-command-window.kite-dark .command-kind,
         window.kite-command-window.kite-dark .command-footer { color: #9aa0a6; }
-    )CSS";
+    )CSS") + kAvatarCss;
 
     GtkCssProvider *css_provider = gtk_css_provider_new();
-    gtk_css_provider_load_from_data(css_provider, BROWSER_CSS, -1, NULL);
+    gtk_css_provider_load_from_data(css_provider, BROWSER_CSS.c_str(), -1, NULL);
     gtk_style_context_add_provider_for_screen(gdk_screen_get_default(), GTK_STYLE_PROVIDER(css_provider),
                                               GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
 
@@ -300,6 +298,8 @@ int main(int argc, char *argv[]) {
     g_free(startup_url);
     gtk_main();
 
+    if (!profile_is_guest() && !session_snapshot_pending())
+        session_end();
     privacy_clear_on_exit();
     history_close();
     if (profile_is_guest())

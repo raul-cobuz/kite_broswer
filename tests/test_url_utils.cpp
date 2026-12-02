@@ -93,8 +93,8 @@ int main() {
     expect_eq(url_host("not a url"), "", "invalid URL has no host");
     expect_eq(url_host(""), "", "empty URL has no host");
 
-    expect_eq(url_origin("https://Example.COM/path"), "https://example.com:443", "https origin gets default port");
-    expect_eq(url_origin("http://example.com"), "http://example.com:80", "http origin gets default port");
+    expect_eq(url_origin("https://Example.COM/path"), "https://example.com", "HTTPS origin omits the default port");
+    expect_eq(url_origin("http://example.com"), "http://example.com", "HTTP origin omits the default port");
     expect_eq(url_origin("https://example.com:8443/path"), "https://example.com:8443", "explicit port kept");
     expect_eq(url_origin("http://127.0.0.1:8080/admin"), "http://127.0.0.1:8080", "IPv4 origin keeps port");
     expect_eq(url_origin("https://[::1]:8443/"), "https://[::1]:8443", "IPv6 origin keeps brackets");

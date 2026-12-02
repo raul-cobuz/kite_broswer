@@ -21,18 +21,29 @@ static WebKitWebContext *incognito_context = nullptr;
 static std::vector<std::string> closed_tabs;
 static const size_t max_closed_tabs = 10;
 static int next_tab_id = 1;
+static gboolean session_dirty = FALSE;
 static guint session_save_timeout = 0;
 
 static gboolean on_session_save_timeout(gpointer user_data) {
     (void)user_data;
     session_save_timeout = 0;
-    save_browser_session();
+    if (session_dirty)
+        save_browser_session();
     return G_SOURCE_REMOVE;
 }
 
 // A page load changes the tab's URL, but rewriting the whole session file on
 // every commit and finish is wasteful. Coalesce the writes instead.
+void session_snapshot_saved(bool success) {
+    session_dirty = !success;
+}
+
+bool session_snapshot_pending() {
+    return session_dirty;
+}
+
 static void schedule_session_save() {
+    session_dirty = TRUE;
     if (session_save_timeout)
         g_source_remove(session_save_timeout);
     session_save_timeout = g_timeout_add(400, on_session_save_timeout, nullptr);
@@ -210,82 +221,73 @@ void reopen_last_closed_tab() {
     create_new_tab(url.c_str());
 }
 
-typedef struct {
-    WebKitWebView *view;
-    gchar *query;
-} GoogleFallbackRequest;
-
-static gboolean run_google_fallback(gpointer data) {
-    GoogleFallbackRequest *request = (GoogleFallbackRequest *)data;
-    g_object_set_data(G_OBJECT(request->view), "kite_google_fallback_pending", nullptr);
-
-    if (request->query && *request->query) {
-        std::string fallback = search_url_for_engine(request->query, "duckduckgo");
-        g_printerr("[Kite] Google verification page detected; retrying search with DuckDuckGo: %s\n",
-                   request->query);
-        webkit_web_view_load_uri(request->view, fallback.c_str());
-        show_google_fallback_notice(request->query);
-    }
-
-    g_object_unref(request->view);
-    g_free(request->query);
-    g_free(request);
-    return G_SOURCE_REMOVE;
-}
-
-static void schedule_google_fallback(WebKitWebView *web_view, const std::string &query) {
-    if (!web_view || query.empty() || !settings_google_fallback())
-        return;
-    if (g_object_get_data(G_OBJECT(web_view), "kite_google_fallback_pending"))
-        return;
-
-    g_object_set_data(G_OBJECT(web_view), "kite_google_fallback_pending", GINT_TO_POINTER(1));
-    GoogleFallbackRequest *request = g_new0(GoogleFallbackRequest, 1);
-    request->view = WEBKIT_WEB_VIEW(g_object_ref(web_view));
-    request->query = g_strdup(query.c_str());
-    g_idle_add(run_google_fallback, request);
-}
-
-// Google serves a /sorry/ challenge page when it decides a search is automated.
-// Intercept the navigation before it commits, recover the query from the
-// continue= parameter, and retry it on DuckDuckGo instead.
-static gboolean on_decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *decision,
-                                 WebKitPolicyDecisionType decision_type, gpointer user_data) {
-    (void)user_data;
-    if (decision_type != WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION &&
-        decision_type != WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION)
-        return FALSE;
-
-    WebKitNavigationAction *action =
-        webkit_navigation_policy_decision_get_navigation_action(WEBKIT_NAVIGATION_POLICY_DECISION(decision));
-    if (!action)
-        return FALSE;
-    WebKitURIRequest *request = webkit_navigation_action_get_request(action);
-    const gchar *uri = request ? webkit_uri_request_get_uri(request) : nullptr;
-    if (!uri || !is_google_challenge_url(uri))
-        return FALSE;
-
+static void retry_google_search(WebKitWebView *view, const gchar *uri) {
     std::string query = google_challenge_query(uri);
-    if (query.empty() || !settings_google_fallback())
-        return FALSE;
+    std::string fallback = search_url_for_engine(query, "duckduckgo");
+    webkit_web_view_load_uri(view, fallback.c_str());
+    if (view == get_active_webview())
+        show_google_fallback_notice(query.c_str());
+}
 
-    webkit_policy_decision_ignore(decision);
-    schedule_google_fallback(web_view, query);
-    return TRUE;
+static void on_fallback_response(GtkDialog *dialog, gint response, WebKitWebView *view) {
+    const gchar *uri = static_cast<const gchar *>(g_object_get_data(G_OBJECT(dialog), "challenge-uri"));
+    if ((response == GTK_RESPONSE_YES || response == GTK_RESPONSE_APPLY) &&
+        g_strcmp0(uri, webkit_web_view_get_uri(view)) == 0) {
+        if (response == GTK_RESPONSE_YES) {
+            settings_set_google_fallback(true);
+            save_settings();
+        }
+        retry_google_search(view, uri);
+    }
+    gtk_widget_destroy(GTK_WIDGET(dialog));
+}
+
+static void dismiss_obsolete_prompt(WebKitWebView *view, WebKitLoadEvent event, GtkWidget *dialog) {
+    const gchar *uri = static_cast<const gchar *>(g_object_get_data(G_OBJECT(dialog), "challenge-uri"));
+    if (event == WEBKIT_LOAD_STARTED || g_strcmp0(uri, webkit_web_view_get_uri(view)) != 0)
+        gtk_widget_destroy(dialog);
+}
+
+static gboolean offer_google_fallback(gpointer data) {
+    WebKitWebView *view = WEBKIT_WEB_VIEW(data);
+    const gchar *uri = webkit_web_view_get_uri(view);
+    if (!gtk_widget_get_parent(GTK_WIDGET(view)) || !uri || !is_google_challenge_url(uri) ||
+        google_challenge_query(uri).empty())
+        return G_SOURCE_REMOVE;
+    const auto *handled = static_cast<const gchar *>(g_object_get_data(G_OBJECT(view), "kite_handled_challenge"));
+    if (g_strcmp0(uri, handled) == 0)
+        return G_SOURCE_REMOVE;
+    g_object_set_data_full(G_OBJECT(view), "kite_handled_challenge", g_strdup(uri), g_free);
+
+    if (settings_google_fallback()) {
+        retry_google_search(view, uri);
+        return G_SOURCE_REMOVE;
+    }
+    GtkWidget *dialog = gtk_message_dialog_new(GTK_WINDOW(browser.main_window),
+        (GtkDialogFlags)(GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT), GTK_MESSAGE_QUESTION,
+        GTK_BUTTONS_NONE, "Google blocked automated searches. Retry with DuckDuckGo?");
+    gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog), "Search: %s",
+                                             google_challenge_query(uri).c_str());
+    gtk_dialog_add_buttons(GTK_DIALOG(dialog), "Stay on Google", GTK_RESPONSE_CANCEL,
+                           "Retry once", GTK_RESPONSE_APPLY, "Always use DuckDuckGo", GTK_RESPONSE_YES, nullptr);
+    gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_CANCEL);
+    g_object_set_data_full(G_OBJECT(dialog), "challenge-uri", g_strdup(uri), g_free);
+    g_signal_connect_object(dialog, "response", G_CALLBACK(on_fallback_response), view, G_CONNECT_DEFAULT);
+    g_signal_connect_object(view, "destroy", G_CALLBACK(gtk_widget_destroy), dialog, G_CONNECT_SWAPPED);
+    g_signal_connect_object(view, "load-changed", G_CALLBACK(dismiss_obsolete_prompt), dialog, G_CONNECT_DEFAULT);
+    gtk_widget_show(dialog);
+    return G_SOURCE_REMOVE;
 }
 
 static void on_load_changed(WebKitWebView *web_view, WebKitLoadEvent load_event, gpointer user_data) {
     const gchar *uri = webkit_web_view_get_uri(web_view);
-
-    if (uri && is_google_challenge_url(uri) && settings_google_fallback()) {
-        std::string query = google_challenge_query(uri);
-        if (!query.empty()) {
-            if (webkit_web_view_is_loading(web_view))
-                webkit_web_view_stop_loading(web_view);
-            schedule_google_fallback(web_view, query);
-            return;
-        }
-    }
+    // Observe top-level navigation, including server redirects. Leaving the
+    // challenge navigation intact makes Stay on Google and dismissal identical.
+    bool challenge = uri && is_google_challenge_url(uri);
+    if (!challenge || load_event == WEBKIT_LOAD_STARTED)
+        g_object_set_data(G_OBJECT(web_view), "kite_handled_challenge", nullptr);
+    if (challenge && load_event != WEBKIT_LOAD_FINISHED)
+        g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, offer_google_fallback, g_object_ref(web_view), g_object_unref);
 
     GtkWidget *label = GTK_WIDGET(g_object_get_data(G_OBJECT(web_view), "tab_label"));
 
@@ -302,6 +304,8 @@ static void on_load_changed(WebKitWebView *web_view, WebKitLoadEvent load_event,
         if (!webview_is_incognito(web_view) && is_trackable_url(uri))
             history_record_visit(uri, "");
 
+        if (!webview_is_incognito(web_view))
+            schedule_session_save();
         apply_site_zoom(web_view);
         update_bookmark_button(web_view);
         update_tab_visuals(web_view);
@@ -327,7 +331,8 @@ static void on_load_changed(WebKitWebView *web_view, WebKitLoadEvent load_event,
 
         update_bookmark_button(web_view);
         update_tab_visuals(web_view);
-        schedule_session_save();
+        if (!webview_is_incognito(web_view))
+            schedule_session_save();
     }
 
     if (web_view != get_active_webview())
@@ -625,7 +630,6 @@ static WebKitWebView *create_tab_view(const gchar *url, gboolean incognito, WebK
     gtk_box_pack_start(GTK_BOX(tab_box), close_btn, FALSE, FALSE, 0);
 
     g_signal_connect(web_view, "load-changed", G_CALLBACK(on_load_changed), NULL);
-    g_signal_connect(web_view, "decide-policy", G_CALLBACK(on_decide_policy), NULL);
     g_signal_connect(web_view, "load-failed", G_CALLBACK(on_load_failed), NULL);
     g_signal_connect(web_view, "load-failed-with-tls-errors", G_CALLBACK(on_load_failed_with_tls_errors), NULL);
     g_signal_connect(web_view, "web-process-terminated", G_CALLBACK(on_web_process_terminated), NULL);

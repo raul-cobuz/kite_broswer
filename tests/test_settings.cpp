@@ -1,5 +1,7 @@
 #include "settings.h"
 
+#include "history.h"
+
 #include <glib.h>
 #include <glib/gstdio.h>
 
@@ -37,7 +39,13 @@ int main() {
     check(get_permission_decision("media", "https://example.com:443") == -1, "unknown permission decision");
     expect_str(settings_homepage(), "kite://newtab", "homepage defaults to new tab");
     expect_str(settings_search_engine(), "google", "search engine defaults to Google");
-    check(settings_google_fallback(), "Google fallback defaults to on");
+    check(!settings_google_fallback(), "Google fallback defaults to off");
+    std::string legacy_dir = std::string(tmp) + "/kite";
+    g_mkdir_with_parents(legacy_dir.c_str(), 0700);
+    check(g_file_set_contents((legacy_dir + "/settings.ini").c_str(), "[search]\ngoogle_fallback=true\n", -1, nullptr),
+          "legacy fallback default written");
+    load_settings();
+    check(!settings_google_fallback(), "a saved legacy default is not consent");
     check(settings_restore_session(), "session restore defaults to on");
     check(settings_download_directory() && *settings_download_directory(), "download directory has a default");
     check(settings_site_zoom("https://example.com:443") == 1.0, "site zoom defaults to 100%");
@@ -80,13 +88,24 @@ int main() {
     settings_set_search_engine("not-a-search-engine");
     expect_str(settings_search_engine(), "google", "unknown search engine falls back to Google");
     settings_set_search_engine("brave");
-    settings_set_google_fallback(false);
-    check(!settings_google_fallback(), "Google fallback disabled in memory");
+    settings_set_google_fallback(true);
+    check(settings_google_fallback(), "Google fallback enabled in memory");
     settings_set_restore_session(false);
     settings_set_download_directory("/tmp/kite-downloads");
-    settings_set_site_zoom("https://example.com:443", 1.25);
+    gchar *db_path = g_build_filename(tmp, "history.db", nullptr);
+    check(history_init(db_path), "history opens for zoom cleanup");
+    const gint64 now = g_get_real_time();
+    constexpr gint64 day = 24LL * 60 * 60 * G_USEC_PER_SEC;
+    history_import_entry("https://example.com:443/article", "", now - 89 * day, 1);
+    history_import_entry("https://a_b.test/page", "", now, 1);
+    history_import_entry("https://stale.test/old-page", "", now - 91 * day, 1);
+    settings_set_site_zoom("https://example.com:443", 1.15);
+    settings_set_site_zoom("https://example.com", 1.25);
+    settings_set_site_zoom("https://example.com:8080", 1.5);
     settings_set_site_zoom("https://a_b.test:443", 2.0);
-    check(settings_site_zoom("https://example.com:443") == 1.25, "site zoom in memory");
+    settings_set_site_zoom("https://stale.test", 1.75);
+    check(settings_site_zoom("https://example.com:443") == 1.25, "default port shares the site zoom key");
+    check(settings_site_zoom("https://example.com:8080") == 1.5, "non-default port keeps its own zoom");
 
     settings_set_block_ads(false);
     settings_set_strip_tracking_params(false);
@@ -154,7 +173,7 @@ int main() {
     value = g_key_file_get_string(file, "search", "engine", nullptr);
     expect_str(value, "brave", "search engine persisted");
     g_free(value);
-    check(!g_key_file_get_boolean(file, "search", "google_fallback", nullptr), "fallback preference persisted");
+    check(g_key_file_get_boolean(file, "search", "google_fallback", nullptr), "fallback preference persisted");
     check(!g_key_file_get_boolean(file, "session", "restore", nullptr), "session restore persisted");
     value = g_key_file_get_string(file, "downloads", "directory", nullptr);
     expect_str(value, "/tmp/kite-downloads", "download directory persisted");
@@ -186,10 +205,20 @@ int main() {
     value = g_key_file_get_string(file, "newtab", "link0_url", nullptr);
     expect_str(value, "https://example.com/docs", "quick link URL persisted");
     g_free(value);
-    check(g_key_file_get_double(file, "zoom", "zoom|https:_2F_2Fexample.com:443", nullptr) == 1.25,
+    check(g_key_file_get_double(file, "zoom", "zoom|https:_2F_2Fexample.com", nullptr) == 1.25,
           "site zoom persisted");
-    check(g_key_file_get_double(file, "zoom", "zoom|https:_2F_2Fa_5Fb.test:443", nullptr) == 2.0,
+    check(g_key_file_get_double(file, "zoom", "zoom|https:_2F_2Fa_5Fb.test", nullptr) == 2.0,
           "site zoom key escapes origin");
+    check(!g_key_file_has_key(file, "zoom", "zoom|https:_2F_2Fexample.com:443", nullptr),
+          "no duplicate default port key");
+    check(!g_key_file_has_key(file, "zoom", "zoom|https:_2F_2Fstale.test", nullptr),
+          "90-day cleanup drops stale zoom from disk");
+    check(settings_site_zoom("https://stale.test") == 1.0, "stale zoom removed from memory");
+
+    // Simulate a settings file written before origin normalization.
+    g_key_file_remove_key(file, "zoom", "zoom|https:_2F_2Fexample.com", nullptr);
+    g_key_file_set_double(file, "zoom", "zoom|https:_2F_2Fexample.com:443", 1.25);
+    check(g_key_file_save_to_file(file, settings_path, nullptr), "write legacy zoom key");
     g_key_file_free(file);
 
     // Reload from disk into a fresh in-memory state.
@@ -199,7 +228,7 @@ int main() {
     check(get_permission_decision("geolocation", "fe80::1%eth0") == 0, "deny restored");
     expect_str(settings_homepage(), "https://example.org", "homepage restored");
     expect_str(settings_search_engine(), "brave", "search engine restored");
-    check(!settings_google_fallback(), "fallback preference restored");
+    check(settings_google_fallback(), "fallback preference restored");
     check(!settings_restore_session(), "session restore restored");
     expect_str(settings_download_directory(), "/tmp/kite-downloads", "download directory restored");
     check(settings_site_zoom("https://example.com:443") == 1.25, "site zoom restored");
@@ -255,6 +284,9 @@ int main() {
     check(settings_newtab_link_remove("https://example.test/0"), "quick link can be removed");
     check(settings_newtab_link_add("Overflow", "https://overflow.test"), "removed slot can be reused");
 
+    history_close();
+    g_remove(db_path);
+    g_free(db_path);
     g_remove(settings_path);
     gchar *kite_dir = g_path_get_dirname(settings_path);
     g_rmdir(kite_dir);

@@ -1,3 +1,4 @@
+#include "avatar_colors_gen.h"
 #include "kite_pages.h"
 
 #include <glib.h>
@@ -329,7 +330,7 @@ static const char *INCOGNITO_SVG =
     "<path d=\"M49 47h22\" stroke=\"currentColor\" stroke-width=\"4\" stroke-linecap=\"round\"/>"
     "</svg>";
 
-static const char *PAGE_CSS = R"CSS(
+static const std::string PAGE_CSS = std::string(R"CSS(
 :root {
   color-scheme: light;
   --bg: #f8f9fa;
@@ -917,15 +918,6 @@ body.newtab-page.custom-bg { background-size: cover; background-position: center
 body.newtab-page.custom-bg .hero,
 body.newtab-page.custom-bg .shelf { position: relative; }
 .custom-quicklinks .pin-card .tile { background: var(--tile-bg, var(--bg-soft)); }
-.profile-card .ext-icon.avatar-color-0, .avatar-color-0 { background: #1a73e8; color: #fff; }
-.profile-card .ext-icon.avatar-color-1, .avatar-color-1 { background: #d93025; color: #fff; }
-.profile-card .ext-icon.avatar-color-2, .avatar-color-2 { background: #2e9e60; color: #fff; }
-.profile-card .ext-icon.avatar-color-3, .avatar-color-3 { background: #d98a10; color: #fff; }
-.profile-card .ext-icon.avatar-color-4, .avatar-color-4 { background: #8c59db; color: #fff; }
-.profile-card .ext-icon.avatar-color-5, .avatar-color-5 { background: #0d9eaa; color: #fff; }
-.profile-card .ext-icon.avatar-color-6, .avatar-color-6 { background: #e65a8b; color: #fff; }
-.profile-card .ext-icon.avatar-color-7, .avatar-color-7 { background: #737d89; color: #fff; }
-.profile-card .ext-icon.avatar-guest, .avatar-guest { background: #6b7280; color: #fff; }
 .guest-card { border-style: dashed; }
 
 .shelf {
@@ -1159,7 +1151,7 @@ body.newtab-page.custom-bg .shelf { position: relative; }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; }
 }
-)CSS";
+)CSS") + kAvatarCss;
 
 static const char *SEARCH_JS = R"JS(
 <script>
@@ -2112,7 +2104,7 @@ static std::string settings_page(bool incognito, const std::string &path, const 
             "<label class=\"settings-check\" style=\"margin-top:12px\"><input type=\"checkbox\" "
             "name=\"google_fallback\" value=\"1\"" +
             std::string(settings_google_fallback() ? " checked" : "") +
-            "><span>If Google shows a robot-verification page, retry the search with DuckDuckGo.</span></label>"
+            "><span>Automatically retry blocked Google searches with DuckDuckGo.</span></label>"
             "</form></section>";
 
     const gchar *background = settings_newtab_background();
@@ -2180,9 +2172,9 @@ static std::string settings_page(bool incognito, const std::string &path, const 
             "</section>";
     body += "<section class=\"settings-card\"><h2>About the Google fallback</h2>"
             "<p>Google sometimes treats automated WebKit browsers as suspicious and redirects a search to "
-            "<code>/sorry/</code>. When that happens Kite recovers your query and loads DuckDuckGo results "
-            "instead, with a notice above the page. Disable the option above to let the Google page load "
-            "as-is.</p></section>";
+            "<code>/sorry/</code>. By default Kite asks before sending the blocked query to DuckDuckGo. "
+            "You can stay on Google, retry once, or enable automatic retries "
+            "for future blocked searches.</p></section>";
     body += "</main>";
     body += "<footer class=\"page-footer\"><a href=\"kite://newtab\">Kite start page</a>"
             "<a href=\"kite://history\">History</a><a href=\"kite://bookmarks\">Bookmarks</a>"

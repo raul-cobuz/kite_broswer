@@ -4,6 +4,9 @@
 #include <glib/gstdio.h>
 
 #include <cstdio>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <utime.h>
 #include <string>
 
 static int failures = 0;
@@ -81,6 +84,48 @@ int main() {
     check(!profile_delete("work", &delete_error), "current profile cannot be deleted");
 
     profile_init("default");
+    int ready[2];
+    int finish[2];
+    if (pipe(ready) != 0 || pipe(finish) != 0)
+        return 1;
+    pid_t child = fork();
+    if (child == 0) {
+        close(ready[0]);
+        close(finish[1]);
+        if (!profile_init("work") || write(ready[1], "1", 1) != 1)
+            _exit(1);
+        char byte = 0;
+        _exit(read(finish[0], &byte, 1) == 1 ? 0 : 1);
+    }
+    close(ready[1]);
+    close(finish[0]);
+    if (child < 0)
+        return 1;
+    char byte = 0;
+    if (read(ready[0], &byte, 1) != 1)
+        return 1;
+    check(!profile_delete("work", &delete_error), "another process prevents deletion");
+    check(delete_error == "Profile in use by another Kite window", "locked profile deletion error");
+    check(!profile_init("work"), "another process prevents opening the same profile");
+    check(std::string(profile_current_id()) == "default", "failed switch keeps the previous profile");
+    if (write(finish[1], "1", 1) != 1)
+        return 1;
+    int status = 0;
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "profile holder exited successfully");
+    close(ready[0]);
+    close(finish[1]);
+    const auto now = g_get_real_time() / G_USEC_PER_SEC;
+    const struct utimbuf old = {now - 25 * 60 * 60, now - 25 * 60 * 60};
+    std::string work_lock = std::string(data_home) + "/kite/profiles/work/profile.lock";
+    std::string stale_record = std::to_string(child) + " " + std::to_string(old.modtime);
+    check(g_file_set_contents(work_lock.c_str(), stale_record.c_str(), -1, nullptr) &&
+          utime(work_lock.c_str(), &old) == 0, "stale named profile lock metadata written");
+    check(profile_init("default"), "startup checks stale profile locks");
+    GStatBuf lock_info{};
+    check(g_stat(work_lock.c_str(), &lock_info) == 0 && lock_info.st_size == 0,
+          "stale metadata is cleared while keeping the lock inode");
+
     check(profile_delete("work", &delete_error), "non-current profile deleted");
     check(!profile_exists("work"), "deleted profile is gone");
 
@@ -101,13 +146,33 @@ int main() {
     check(red >= 0 && red <= 1 && green >= 0 && green <= 1 && blue >= 0 && blue <= 1,
           "named avatar RGB is normalized");
 
-    profile_init_guest();
+    std::string stale = std::string(cache_home) + "/kite/kite-guest-stale";
+    std::string live = std::string(cache_home) + "/kite/kite-guest-live";
+    std::string fresh = std::string(cache_home) + "/kite/kite-guest-fresh";
+    check(g_mkdir_with_parents(stale.c_str(), 0700) == 0 &&
+          g_mkdir_with_parents(live.c_str(), 0700) == 0 &&
+          g_mkdir_with_parents(fresh.c_str(), 0700) == 0, "guest cleanup fixtures created");
+    std::string pid = std::to_string(getpid());
+    std::string live_pid = live + "/.pid";
+    check(g_file_set_contents(live_pid.c_str(), pid.c_str(), -1, nullptr), "live guest PID written");
+    check(utime(stale.c_str(), &old) == 0 && utime(live.c_str(), &old) == 0, "guest fixtures aged");
+    check(profile_init_guest(), "guest profile initializes");
+    check(!g_file_test(stale.c_str(), G_FILE_TEST_EXISTS), "old unowned guest removed");
+    check(g_file_test(live.c_str(), G_FILE_TEST_IS_DIR), "old live guest retained");
+    check(g_file_test(fresh.c_str(), G_FILE_TEST_IS_DIR), "fresh guest retained");
+    g_remove(live_pid.c_str());
+    g_rmdir(live.c_str());
+    g_rmdir(fresh.c_str());
     check(profile_is_guest(), "guest profile becomes current");
     check(std::string(profile_current_id()) == "guest", "guest profile id");
     check(std::string(profile_current_name()) == "Guest", "guest profile display name");
     check(std::string(profile_data_dir()) != expected_data, "guest data does not use the named profile directory");
     std::string guest_data = profile_data_dir();
     check(g_file_test(guest_data.c_str(), G_FILE_TEST_IS_DIR), "guest data directory created");
+    gchar *guest_pid = nullptr;
+    check(g_file_get_contents((guest_data + "/.pid").c_str(), &guest_pid, nullptr, nullptr) &&
+          std::string(g_strstrip(guest_pid)) == pid, "new guest records owner PID");
+    g_free(guest_pid);
     size_t registry_count = profile_list().size();
     check(registry_count <= 2, "guest profiles stay out of the registry");
     bool guest_listed = false;

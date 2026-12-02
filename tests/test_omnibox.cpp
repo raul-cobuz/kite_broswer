@@ -1,4 +1,5 @@
 #include "omnibox.h"
+#include "suggestions.h"
 
 #include <glib.h>
 #include <glib/gstdio.h>
@@ -87,6 +88,24 @@ int main() {
 
     suggestions = omnibox_suggestions("", true, 10);
     check(suggestions.empty(), "empty query returns no suggestions");
+
+    // Compare the URL overload with the keyed ranking used by the command palette.
+    std::vector<SuggestionCandidate> candidates = {
+        {{OmniboxKind::History, "first", "a", ""}, 30},
+        {{OmniboxKind::History, "second", "b", ""}, 30},
+        {{OmniboxKind::History, "duplicate", "a", ""}, 90},
+        {{OmniboxKind::History, "highest", "c", ""}, 50},
+    };
+    auto urls = rank_suggestions(candidates, 2);
+    auto commands = rank_suggestions(candidates, 2, [](const OmniboxSuggestion &item) {
+        return "url:" + item.url;
+    });
+    check(urls.size() == 2 && commands.size() == 2, "both ranking paths respect the limit");
+    if (urls.size() == 2 && commands.size() == 2) {
+        check(urls[0].title == "highest" && urls[1].title == "first", "stable ranking and first duplicate win");
+        check(commands[0].title == urls[0].title && commands[1].title == urls[1].title,
+              "same inputs produce identical rankings");
+    }
 
     history_close();
     g_remove(db_path);

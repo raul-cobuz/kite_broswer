@@ -16,6 +16,7 @@ struct HistoryEntry {
 struct PinnedLink {
     std::string url;
     std::string title;
+    gint64 added_at = 0;
 };
 
 constexpr int KITE_MAX_PINNED_LINKS = 5;
@@ -37,7 +38,7 @@ void history_update_title(const gchar *url, const gchar *title);
 
 std::vector<HistoryEntry> history_recent(int limit);
 std::vector<HistoryEntry> history_completions(const gchar *text, int limit);
-void history_import_entry(const gchar *url, const gchar *title, gint64 last_visit, int visit_count);
+bool history_import_entry(const gchar *url, const gchar *title, gint64 last_visit, int visit_count);
 void history_delete_url(const gchar *url);
 void history_clear();
 
@@ -64,9 +65,10 @@ std::vector<SyncDeletion> sync_deletions();
 // copy was created or visited after deleted_at.
 void sync_apply_deletion(const gchar *kind, const gchar *url, gint64 deleted_at);
 gint64 history_last_visit(const gchar *url);
+gint64 history_last_host_visit(const gchar *host);
 
 std::vector<PinnedLink> pinned_links_list();
 int pinned_links_count();
-bool pinned_link_add(const gchar *url, const gchar *title);
+bool pinned_link_add(const gchar *url, const gchar *title, gint64 added_at = 0);
 bool pinned_link_remove(const gchar *url);
 bool pinned_link_exists(const gchar *url);

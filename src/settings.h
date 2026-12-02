@@ -38,7 +38,7 @@ void settings_set_restore_session(bool enabled);
 const gchar *settings_download_directory();
 void settings_set_download_directory(const gchar *path);
 
-// Site zoom keys are origins: scheme://host:port (see url_origin).
+// Site zoom keys are normalized origins (see url_origin).
 double settings_site_zoom(const gchar *origin);
 void settings_set_site_zoom(const gchar *origin, double level);
 void settings_clear_site_zoom(const gchar *origin);

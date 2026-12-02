@@ -22,6 +22,7 @@ static gboolean exception_added = false;
 static gboolean private_exception_added = false;
 static gboolean adblock_enabled = true;
 static guint exception_generation = 0;
+static guint exception_reload_id = 0;
 
 static bool is_youtube_host(const std::string &host) {
     return host == "youtube.com" || g_str_has_suffix(host.c_str(), ".youtube.com") ||
@@ -147,15 +148,8 @@ static void on_exception_saved(GObject *source, GAsyncResult *res, gpointer user
     }
 }
 
-void adblock_reload_exceptions() {
-    exception_generation++;
-    sync_youtube_adblock();
-
-    if (!adblock_enabled || !content_manager || !filter_store) {
-        remove_exception_filter();
-        return;
-    }
-
+static gboolean reload_exceptions(gpointer) {
+    exception_reload_id = 0;
     gchar **hosts = settings_adblock_exception_hosts();
     std::vector<std::string> exceptions;
     for (gchar **host = hosts; host && *host; host++)
@@ -164,14 +158,33 @@ void adblock_reload_exceptions() {
 
     if (exceptions.empty()) {
         remove_exception_filter();
-        return;
+        return G_SOURCE_REMOVE;
     }
 
     std::string json = adblock_exception_rules_json(exceptions);
     GBytes *bytes = g_bytes_new(json.data(), json.size());
+    g_debug("[Kite] Compiling %zu site ad-block exception(s).", exceptions.size());
     webkit_user_content_filter_store_save(filter_store, "kite_exceptions", bytes, nullptr, on_exception_saved,
                                           GUINT_TO_POINTER(exception_generation));
     g_bytes_unref(bytes);
+    return G_SOURCE_REMOVE;
+}
+
+void adblock_reload_exceptions() {
+    // Invalidate in-flight compilations as soon as the settings change.
+    exception_generation++;
+    sync_youtube_adblock();
+    if (exception_reload_id) {
+        g_source_remove(exception_reload_id);
+        exception_reload_id = 0;
+    }
+
+    if (!adblock_enabled || !content_manager || !filter_store) {
+        remove_exception_filter();
+        return;
+    }
+
+    exception_reload_id = g_timeout_add(200, reload_exceptions, nullptr);
 }
 
 static void on_base_filter_saved(GObject *source, GAsyncResult *res, gpointer user_data) {

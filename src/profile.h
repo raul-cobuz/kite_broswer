@@ -16,11 +16,11 @@ struct ProfileInfo {
 // nullptr to use the active-profile marker (or the default profile). The
 // default profile keeps the legacy Kite directories; named profiles live in
 // isolated subdirectories.
-void profile_init(const gchar *requested_id = nullptr);
+bool profile_init(const gchar *requested_id = nullptr, std::string *error = nullptr);
 
 // A guest profile uses a throwaway directory that is removed when Kite exits.
 // It never writes the active-profile marker and is not part of the registry.
-void profile_init_guest();
+bool profile_init_guest(std::string *error = nullptr);
 bool profile_is_guest();
 void profile_cleanup_guest();
 

@@ -11,7 +11,7 @@ static gchar *permission_origin(WebKitWebView *web_view) {
     if (g_str_has_prefix(uri, "file://"))
         return g_strdup("local files");
 
-    std::string origin = url_origin(uri);
+    std::string origin = url_origin(uri, true);
     return g_strdup(origin.empty() ? "this page" : origin.c_str());
 }
 

@@ -2,10 +2,29 @@
 
 #include <glib/gstdio.h>
 
+#include <cerrno>
+
 #include "profile.h"
 
 static gchar *session_path() {
     return g_build_filename(profile_config_dir(), "session.ini", nullptr);
+}
+
+// Keep the marker through successful checkpoints. A process killed while
+// idle still needs to offer its last checkpoint on the next launch.
+bool session_begin() {
+    g_autofree gchar *path = g_build_filename(profile_config_dir(), "session.dirty", nullptr);
+    bool interrupted = g_file_test(path, G_FILE_TEST_EXISTS);
+    g_mkdir_with_parents(profile_config_dir(), 0700);
+    if (!interrupted && !g_file_set_contents(path, "", 0, nullptr))
+        g_printerr("[Kite] Could not mark session open.\n");
+    return interrupted;
+}
+
+void session_end() {
+    g_autofree gchar *path = g_build_filename(profile_config_dir(), "session.dirty", nullptr);
+    if (g_remove(path) != 0 && errno != ENOENT)
+        g_printerr("[Kite] Could not mark session closed: %s\n", g_strerror(errno));
 }
 
 bool session_load(SessionState *state) {
@@ -67,11 +86,9 @@ bool session_load(SessionState *state) {
     return true;
 }
 
-void session_save(const SessionState &state) {
-    if (state.urls.empty()) {
-        session_clear();
-        return;
-    }
+bool session_save(const SessionState &state) {
+    if (state.urls.empty())
+        return session_clear();
 
     GKeyFile *file = g_key_file_new();
     g_key_file_set_integer(file, "session", "count", (gint)state.urls.size());
@@ -95,7 +112,8 @@ void session_save(const SessionState &state) {
     gsize length = 0;
     gchar *data = g_key_file_to_data(file, &length, nullptr);
     GError *error = nullptr;
-    if (!g_file_set_contents(path, data, (gssize)length, &error)) {
+    bool ok = g_file_set_contents(path, data, (gssize)length, &error);
+    if (!ok) {
         g_printerr("[Kite] Could not save session: %s\n", error->message);
         g_clear_error(&error);
     } else {
@@ -104,10 +122,12 @@ void session_save(const SessionState &state) {
     g_free(data);
     g_free(path);
     g_key_file_free(file);
+    return ok;
 }
 
-void session_clear() {
+bool session_clear() {
     gchar *path = session_path();
-    g_remove(path);
+    bool ok = g_remove(path) == 0 || errno == ENOENT;
     g_free(path);
+    return ok;
 }

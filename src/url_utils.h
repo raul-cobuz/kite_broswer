@@ -9,7 +9,7 @@ std::string resolve_url_input(const std::string &text);
 std::string url_host(const std::string &url);
 // scheme://host:port with the scheme's default port filled in, e.g.
 // "https://example.com:443". Empty when the URL has no host.
-std::string url_origin(const std::string &url);
+std::string url_origin(const std::string &url, bool include_default_port = false);
 std::string strip_tracking_params(const std::string &url);
 
 // Lowercases ASCII text for case-insensitive matching.

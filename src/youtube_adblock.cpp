@@ -280,9 +280,25 @@ static const char *YOUTUBE_ADBLOCK_JS = R"JS(
   else
     installStyle();
 
-  window.setInterval(skipAds, 500);
-  window.setInterval(hideAdParents, 1000);
-  window.setInterval(installStyle, 2000);
+  var skipTimer = null;
+  var hideTimer = null;
+  var styleTimer = null;
+
+  function updateTimers() {
+    if (document.hidden) {
+      window.clearInterval(skipTimer);
+      window.clearInterval(hideTimer);
+      window.clearInterval(styleTimer);
+      skipTimer = hideTimer = styleTimer = null;
+    } else if (skipTimer === null) {
+      skipTimer = window.setInterval(skipAds, 500);
+      hideTimer = window.setInterval(hideAdParents, 1000);
+      styleTimer = window.setInterval(installStyle, 2000);
+    }
+  }
+
+  document.addEventListener('visibilitychange', updateTimers);
+  updateTimers();
 })();
 )JS";
 

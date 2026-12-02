@@ -2,69 +2,15 @@
 
 #include <glib.h>
 
-#include <algorithm>
 #include <unordered_map>
-#include <unordered_set>
 
 #include "history.h"
 #include "kite_urls.h"
 #include "settings.h"
+#include "suggestions.h"
 #include "url_utils.h"
 
 namespace {
-
-struct Candidate {
-    OmniboxSuggestion suggestion;
-    int score = 0;
-};
-
-bool contains(const std::string &haystack, const std::string &needle) {
-    return lower_ascii(haystack).find(needle) != std::string::npos;
-}
-
-int match_bonus(const OmniboxSuggestion &suggestion, const std::string &needle) {
-    std::string title = lower_ascii(suggestion.title);
-    std::string url = lower_ascii(suggestion.url);
-    int bonus = 0;
-    if (title.rfind(needle, 0) == 0)
-        bonus += 8;
-    else if (title.find(needle) != std::string::npos)
-        bonus += 4;
-    if (url.rfind(needle, 0) == 0)
-        bonus += 6;
-    else if (url.find(needle) != std::string::npos)
-        bonus += 2;
-    return bonus;
-}
-
-int kind_bonus(OmniboxKind kind) {
-    switch (kind) {
-    case OmniboxKind::Pin:
-        return 30;
-    case OmniboxKind::Bookmark:
-        return 20;
-    case OmniboxKind::History:
-        return 10;
-    case OmniboxKind::Page:
-        return 5;
-    default:
-        return 0;
-    }
-}
-
-void add_candidate(std::vector<Candidate> &candidates, std::unordered_set<std::string> &seen,
-                   OmniboxSuggestion suggestion, int base_score) {
-    if (suggestion.url.empty())
-        return;
-    if (suggestion.title.empty())
-        suggestion.title = suggestion.url;
-    if (!seen.insert(suggestion.url).second)
-        return;
-    Candidate candidate;
-    candidate.suggestion = suggestion;
-    candidate.score = base_score + kind_bonus(suggestion.kind);
-    candidates.push_back(candidate);
-}
 
 std::vector<OmniboxSuggestion> builtin_pages() {
     return {
@@ -78,25 +24,18 @@ std::vector<OmniboxSuggestion> builtin_pages() {
     };
 }
 
-bool suggestion_matches(const OmniboxSuggestion &suggestion, const std::string &needle) {
-    return contains(suggestion.title, needle) || contains(suggestion.url, needle) ||
-           contains(suggestion.detail, needle);
-}
-
 } // namespace
 
 std::vector<OmniboxSuggestion> omnibox_suggestions(const gchar *text, bool include_personal, int limit) {
-    std::vector<OmniboxSuggestion> results;
     if (!text || !*text)
-        return results;
+        return {};
 
     std::string query = text;
     std::string needle = lower_ascii(query);
     if (limit <= 0)
         limit = 10;
 
-    std::vector<Candidate> candidates;
-    std::unordered_set<std::string> seen;
+    std::vector<SuggestionCandidate> candidates;
 
     std::string search_target = search_url(query);
     std::string resolved = normalize_url(query);
@@ -106,7 +45,7 @@ std::vector<OmniboxSuggestion> omnibox_suggestions(const gchar *text, bool inclu
         open.title = "Open " + resolved;
         open.url = resolved;
         open.detail = "Address";
-        add_candidate(candidates, seen, open, 1020);
+        add_candidate(candidates, open, 1020);
     }
 
     const gchar *engine = settings_search_engine();
@@ -116,11 +55,11 @@ std::vector<OmniboxSuggestion> omnibox_suggestions(const gchar *text, bool inclu
     search.title = std::string("Search ") + engine_name + " for \"" + query + "\"";
     search.url = search_target;
     search.detail = engine_name;
-    add_candidate(candidates, seen, search, 1000);
+    add_candidate(candidates, search, 1000);
 
     for (const auto &page : builtin_pages()) {
         if (suggestion_matches(page, needle))
-            add_candidate(candidates, seen, page, 40 + match_bonus(page, needle));
+            add_candidate(candidates, page, 40 + match_bonus(page, needle));
     }
 
     if (include_personal) {
@@ -143,7 +82,7 @@ std::vector<OmniboxSuggestion> omnibox_suggestions(const gchar *text, bool inclu
             suggestion.url = entry.url;
             suggestion.detail = entry.host;
             if (suggestion_matches(suggestion, needle))
-                add_candidate(candidates, seen, suggestion, 20 + match_bonus(suggestion, needle));
+                add_candidate(candidates, suggestion, 20 + match_bonus(suggestion, needle));
         }
 
         for (const auto &pin : pins) {
@@ -153,7 +92,7 @@ std::vector<OmniboxSuggestion> omnibox_suggestions(const gchar *text, bool inclu
             suggestion.url = pin.url;
             suggestion.detail = url_host(pin.url.c_str());
             if (suggestion_matches(suggestion, needle))
-                add_candidate(candidates, seen, suggestion, 20 + match_bonus(suggestion, needle));
+                add_candidate(candidates, suggestion, 20 + match_bonus(suggestion, needle));
         }
 
         for (const auto &bookmark : bookmarks) {
@@ -163,19 +102,11 @@ std::vector<OmniboxSuggestion> omnibox_suggestions(const gchar *text, bool inclu
             suggestion.url = bookmark.url;
             suggestion.detail = url_host(bookmark.url.c_str());
             if (suggestion_matches(suggestion, needle))
-                add_candidate(candidates, seen, suggestion, 20 + match_bonus(suggestion, needle));
+                add_candidate(candidates, suggestion, 20 + match_bonus(suggestion, needle));
         }
     }
 
-    std::stable_sort(candidates.begin(), candidates.end(),
-                     [](const Candidate &a, const Candidate &b) { return a.score > b.score; });
-
-    for (const auto &candidate : candidates) {
-        if ((int)results.size() >= limit)
-            break;
-        results.push_back(candidate.suggestion);
-    }
-    return results;
+    return rank_suggestions(candidates, limit);
 }
 
 const char *omnibox_kind_label(OmniboxKind kind) {

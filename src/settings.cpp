@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <cmath>
 
+#include "history.h"
 #include "profile.h"
+#include "url_utils.h"
 
 static GKeyFile *settings = nullptr;
 static gchar *settings_file = nullptr;
@@ -15,11 +17,11 @@ static GHashTable *adblock_exceptions = nullptr;
 static bool dark_mode = false;
 static gchar *homepage = nullptr;
 static gchar *search_engine = nullptr;
-static bool google_fallback = true;
+static bool google_fallback = false;
 static gchar *download_directory = nullptr;
 static bool restore_session = true;
 static bool block_ads = true;
-static bool strip_tracking_params = true;
+static bool strip_tracking_params_enabled = true;
 static bool clear_on_exit = false;
 static gchar *sync_folder = nullptr;
 static bool sync_on_startup = true;
@@ -121,6 +123,27 @@ static gchar *normalize_host(const gchar *host) {
     return lower;
 }
 
+static std::string zoom_origin_from_key(const gchar *key) {
+    if (!g_str_has_prefix(key, "zoom|"))
+        return {};
+    std::string origin;
+    for (const gchar *p = key + 5; *p; ++p) {
+        if (*p != '_') {
+            origin += *p;
+            continue;
+        }
+        if (!p[1] || !p[2])
+            return {};
+        int high = g_ascii_xdigit_value(p[1]);
+        int low = g_ascii_xdigit_value(p[2]);
+        if (high < 0 || low < 0 || (high == 0 && low == 0))
+            return {};
+        origin += (char)((high << 4) | low);
+        p += 2;
+    }
+    return origin;
+}
+
 void load_settings() {
     if (permission_decisions)
         g_hash_table_destroy(permission_decisions);
@@ -147,11 +170,11 @@ void load_settings() {
     dark_mode = false;
     homepage = g_strdup("kite://newtab");
     search_engine = g_strdup("google");
-    google_fallback = true;
+    google_fallback = false;
     download_directory = default_download_directory();
     restore_session = true;
     block_ads = true;
-    strip_tracking_params = true;
+    strip_tracking_params_enabled = true;
     clear_on_exit = false;
     sync_folder = g_strdup("");
     sync_on_startup = true;
@@ -200,12 +223,10 @@ void load_settings() {
     search_engine = g_strdup(normalize_search_engine(configured_engine));
     g_free(configured_engine);
 
-    gboolean fallback = g_key_file_get_boolean(settings, "search", "google_fallback", &error);
-    if (error) {
-        g_clear_error(&error);
-    } else {
-        google_fallback = fallback;
-    }
+    // Older versions wrote google_fallback=true on every startup, including
+    // profiles whose owners never chose automatic retries.
+    google_fallback = g_key_file_get_boolean(settings, "search", "google_fallback", nullptr) &&
+                      g_key_file_get_boolean(settings, "search", "google_fallback_opt_in", nullptr);
 
     g_free(download_directory);
     gchar *default_dir = default_download_directory();
@@ -230,7 +251,7 @@ void load_settings() {
     if (error) {
         g_clear_error(&error);
     } else {
-        strip_tracking_params = strip;
+        strip_tracking_params_enabled = strip;
     }
 
     gboolean clear_data = g_key_file_get_boolean(settings, "privacy", "clear_on_exit", &error);
@@ -293,7 +314,13 @@ void load_settings() {
                 g_clear_error(&zoom_error);
                 continue;
             }
-            g_hash_table_replace(site_zoom_levels, g_strdup(keys[i]), g_memdup2(&level, sizeof(double)));
+            std::string stored_origin = zoom_origin_from_key(keys[i]);
+            std::string origin = url_origin(stored_origin);
+            if (origin.empty())
+                continue;
+            // Prefer a key that is already canonical if both forms exist.
+            if (origin == stored_origin || !g_hash_table_contains(site_zoom_levels, origin.c_str()))
+                g_hash_table_replace(site_zoom_levels, g_strdup(origin.c_str()), g_memdup2(&level, sizeof(double)));
         }
         g_strfreev(keys);
     }
@@ -306,13 +333,14 @@ void save_settings() {
     g_key_file_set_string(settings, "general", "homepage", settings_homepage());
     g_key_file_set_string(settings, "search", "engine", settings_search_engine());
     g_key_file_set_boolean(settings, "search", "google_fallback", google_fallback);
+    g_key_file_set_boolean(settings, "search", "google_fallback_opt_in", google_fallback);
     g_key_file_set_boolean(settings, "session", "restore", restore_session);
     g_key_file_set_string(settings, "downloads", "directory", settings_download_directory());
     // Downloads always prompt now; drop the obsolete automatic-save flag.
     g_key_file_remove_key(settings, "downloads", "ask", nullptr);
 
     g_key_file_set_boolean(settings, "privacy", "block_ads", block_ads);
-    g_key_file_set_boolean(settings, "privacy", "strip_tracking_params", strip_tracking_params);
+    g_key_file_set_boolean(settings, "privacy", "strip_tracking_params", strip_tracking_params_enabled);
     g_key_file_set_boolean(settings, "privacy", "clear_on_exit", clear_on_exit);
 
     g_key_file_set_string(settings, "sync", "folder", settings_sync_folder());
@@ -363,8 +391,18 @@ void save_settings() {
         gpointer key = nullptr;
         gpointer value = nullptr;
         g_hash_table_iter_init(&iter, site_zoom_levels);
-        while (g_hash_table_iter_next(&iter, &key, &value))
-            g_key_file_set_double(settings, "zoom", (const gchar *)key, *(double *)value);
+        constexpr gint64 max_age = 90LL * 24 * 60 * 60 * G_USEC_PER_SEC;
+        const gint64 cutoff = g_get_real_time() - max_age;
+        while (g_hash_table_iter_next(&iter, &key, &value)) {
+            const gchar *origin = static_cast<const gchar *>(key);
+            if (history_is_ready() && history_last_host_visit(url_host(origin).c_str()) < cutoff) {
+                g_hash_table_iter_remove(&iter);
+                continue;
+            }
+            gchar *stored_key = permission_key("zoom", origin);
+            g_key_file_set_double(settings, "zoom", stored_key, *(double *)value);
+            g_free(stored_key);
+        }
     }
 
     gchar *dir = g_path_get_dirname(settings_file);
@@ -484,27 +522,27 @@ void settings_set_download_directory(const gchar *path) {
 double settings_site_zoom(const gchar *origin) {
     if (!site_zoom_levels || !origin || !*origin)
         return 1.0;
-    gchar *key = permission_key("zoom", origin);
-    gpointer value = g_hash_table_lookup(site_zoom_levels, key);
-    g_free(key);
+    std::string key = url_origin(origin);
+    gpointer value = g_hash_table_lookup(site_zoom_levels, key.c_str());
     return value ? *(double *)value : 1.0;
 }
 
 void settings_set_site_zoom(const gchar *origin, double level) {
     if (!site_zoom_levels || !origin || !*origin)
         return;
-    gchar *key = permission_key("zoom", origin);
+    std::string key = url_origin(origin);
+    if (key.empty())
+        return;
     double *stored = g_new(double, 1);
     *stored = std::round(clamp_zoom(level) * 100.0) / 100.0;
-    g_hash_table_replace(site_zoom_levels, key, stored);
+    g_hash_table_replace(site_zoom_levels, g_strdup(key.c_str()), stored);
 }
 
 void settings_clear_site_zoom(const gchar *origin) {
     if (!site_zoom_levels || !origin || !*origin)
         return;
-    gchar *key = permission_key("zoom", origin);
-    g_hash_table_remove(site_zoom_levels, key);
-    g_free(key);
+    std::string key = url_origin(origin);
+    g_hash_table_remove(site_zoom_levels, key.c_str());
 }
 
 bool settings_block_ads() {
@@ -561,11 +599,11 @@ gchar **settings_adblock_exception_hosts() {
 }
 
 bool settings_strip_tracking_params() {
-    return strip_tracking_params;
+    return strip_tracking_params_enabled;
 }
 
 void settings_set_strip_tracking_params(bool enabled) {
-    strip_tracking_params = enabled;
+    strip_tracking_params_enabled = enabled;
 }
 
 bool settings_clear_on_exit() {

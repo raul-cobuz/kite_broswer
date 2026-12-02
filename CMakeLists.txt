@@ -10,13 +10,29 @@ pkg_check_modules(GLIB REQUIRED IMPORTED_TARGET glib-2.0)
 pkg_check_modules(GTK3 REQUIRED IMPORTED_TARGET gtk+-3.0)
 pkg_check_modules(WEBKIT2 REQUIRED IMPORTED_TARGET webkit2gtk-4.1)
 pkg_check_modules(JSC REQUIRED IMPORTED_TARGET javascriptcoregtk-4.1)
-pkg_check_modules(SQLITE3 REQUIRED IMPORTED_TARGET sqlite3)
+pkg_check_modules(SQLITE3 REQUIRED IMPORTED_TARGET sqlite3>=3.34)
+
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(generated_dir "${CMAKE_CURRENT_BINARY_DIR}/generated")
+configure_file(data/avatar_colors.json.in data/avatar_colors.json COPYONLY)
+add_custom_command(
+    OUTPUT "${generated_dir}/tracking_params.inc" "${generated_dir}/avatar_colors_gen.h"
+           "${generated_dir}/avatar_colors_gen.css"
+    COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_browser_data.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/data/tracking_params.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/data/avatar_colors.json" "${generated_dir}"
+    DEPENDS scripts/generate_browser_data.py data/tracking_params.json "${CMAKE_CURRENT_BINARY_DIR}/data/avatar_colors.json"
+    VERBATIM
+)
 
 # Testable, UI-independent logic.
 add_library(kite_core STATIC
+    "${generated_dir}/tracking_params.inc"
+    "${generated_dir}/avatar_colors_gen.h"
     src/adblock_rules.cpp
     src/bridge_logic.cpp
     src/history.cpp
+    src/suggestions.cpp
     src/omnibox.cpp
     src/profile.cpp
     src/session.cpp
@@ -24,7 +40,7 @@ add_library(kite_core STATIC
     src/sync.cpp
     src/url_utils.cpp
 )
-target_include_directories(kite_core PUBLIC src)
+target_include_directories(kite_core PUBLIC src "${generated_dir}")
 target_link_libraries(kite_core PUBLIC PkgConfig::GLIB PkgConfig::SQLITE3 PkgConfig::JSC)
 target_compile_options(kite_core PRIVATE -Wall -Wextra)
 
@@ -65,6 +81,17 @@ target_compile_options(mybrowser-debug PRIVATE -g -O0 -UNDEBUG)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(test_extensions tests/test_extensions.cpp ${KITE_UI_SOURCES})
+    target_link_libraries(test_extensions PRIVATE kite_core PkgConfig::GTK3 PkgConfig::WEBKIT2)
+    target_compile_options(test_extensions PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    add_test(NAME extensions COMMAND test_extensions)
+    set_tests_properties(extensions PROPERTIES SKIP_RETURN_CODE 77)
+
+    add_executable(test_tracking_params tests/test_tracking_params.cpp)
+    target_link_libraries(test_tracking_params PRIVATE kite_core)
+    target_compile_options(test_tracking_params PRIVATE -Wall -Wextra)
+    add_test(NAME tracking_params COMMAND test_tracking_params)
+
     add_executable(test_url_utils tests/test_url_utils.cpp)
     target_link_libraries(test_url_utils PRIVATE kite_core)
     target_compile_options(test_url_utils PRIVATE -Wall -Wextra)
@@ -110,10 +137,6 @@ if(BUILD_TESTING)
     target_compile_options(test_bridge_logic PRIVATE -Wall -Wextra)
     add_test(NAME bridge_logic COMMAND test_bridge_logic)
 
-    find_package(Python3 COMPONENTS Interpreter QUIET)
-    if(Python3_Interpreter_FOUND)
-        add_test(NAME adblock_filters
-                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_filters.py)
-        set_tests_properties(adblock_filters PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    endif()
+    add_test(NAME adblock_filters COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_filters.py)
+    set_tests_properties(adblock_filters PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endif()

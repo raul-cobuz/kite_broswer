@@ -204,7 +204,7 @@ void save_browser_session() {
 
     if (state.active_index >= (int)state.urls.size())
         state.active_index = 0;
-    session_save(state);
+    session_snapshot_saved(session_save(state));
 }
 
 void switch_profile_and_restart(const gchar *id) {
@@ -1340,7 +1340,18 @@ void create_browser_window(const gchar *startup_url) {
 
     browser.restoring_session = true;
     SessionState saved;
-    bool restored = !profile_is_guest() && settings_restore_session() && session_load(&saved);
+    bool interrupted = !profile_is_guest() && session_begin();
+    bool restored = !profile_is_guest() && (interrupted || settings_restore_session()) && session_load(&saved);
+    if (restored && interrupted) {
+        GtkWidget *dialog = gtk_message_dialog_new(GTK_WINDOW(browser.main_window),
+            (GtkDialogFlags)(GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT), GTK_MESSAGE_QUESTION,
+            GTK_BUTTONS_YES_NO, "Kite didn't close cleanly. Restore previous session?");
+        gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_YES);
+        restored = gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_YES;
+        gtk_widget_destroy(dialog);
+        if (!restored)
+            session_clear();
+    }
     if (restored) {
         for (size_t i = 0; i < saved.urls.size(); i++) {
             create_new_tab(saved.urls[i].c_str());
@@ -1377,6 +1388,7 @@ void create_browser_window(const gchar *startup_url) {
         }
     }
     browser.restoring_session = false;
+    save_browser_session();
 
     gtk_widget_show_all(browser.main_window);
     gtk_widget_hide(browser.split_notebook);

@@ -117,6 +117,14 @@ int main() {
         g_free(contents);
     }
 
+    check(g_file_set_contents(export_path, R"({"settings":{"google_fallback":true}})", -1, nullptr) &&
+          sync_merge_file(export_path, true, &result, &sync_error) && !settings_google_fallback(),
+          "old sync files cannot turn on automatic retries");
+    check(g_file_set_contents(export_path, R"({"settings":{"google_fallback":true,"google_fallback_opt_in":true}})",
+                              -1, nullptr) &&
+          sync_merge_file(export_path, true, &result, &sync_error) && settings_google_fallback(),
+          "explicit fallback preference syncs");
+
     // Deletions travel through the sync file instead of being re-imported.
     bookmark_add("https://tombstone-bookmark.test/", "Tombstone bookmark");
     history_record_visit("https://tombstone-history.test/", "Tombstone history");
@@ -188,6 +196,36 @@ int main() {
         check(exported.find("https://keep.example/") != std::string::npos, "existing shared settings preserved");
         check(exported.find(current_homepage) == std::string::npos, "local settings not published when disabled");
     }
+
+    struct Progress {
+        int calls = 0;
+        int done = 0;
+    } progress;
+    std::string bulk = "{\"history\":[";
+    const gint64 visit = g_get_real_time();
+    for (int i = 1; i <= 5000; i++) {
+        if (i > 1)
+            bulk += ',';
+        bulk += "{\"url\":\"https://bulk.test/" + std::to_string(i) +
+                "\",\"last_visit\":" + std::to_string(visit) + ",\"visit_count\":1}";
+    }
+    bulk += "]}";
+    check(g_file_set_contents(export_path, bulk.c_str(), -1, nullptr), "large sync file written");
+    gint64 started = g_get_monotonic_time();
+    check(sync_merge_file(export_path, false, &result, &sync_error,
+                          [](const gchar *phase, int done, int total, gpointer data) {
+                              auto &state = *static_cast<Progress *>(data);
+                              check(g_str_equal(phase, "history"), "history phase reported");
+                              check(total == 5000 && done - state.done == 500, "batch progress counts");
+                              check(history_transaction_begin(), "progress runs outside the batch transaction");
+                              history_transaction_rollback();
+                              state.calls++;
+                              state.done = done;
+                          }, &progress), "large sync file merged");
+    check(g_get_monotonic_time() - started < 2 * G_USEC_PER_SEC, "large merge takes under two seconds");
+    check(progress.calls == 10 && progress.done == 5000 && result.history_added == 5000,
+          "all ten committed batches reported");
+    check(history_last_visit("https://bulk.test/5000") == visit, "last batch imported");
 
     history_close();
     g_remove(sync_path);
